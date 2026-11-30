@@ -1,7 +1,7 @@
 {
   "latest": {
-    "version": "0.5.3",
-    "mccVersion": "0.5.3",
+    "version": "0.5.4",
+    "mccVersion": "0.5.4",
     "openclawVersion": "2026.11.11",
     "validated": {
       "openclaw": [
@@ -21,19 +21,43 @@
         "v2026.9.24"
       ]
     },
-    "releaseDate": "2026-11-28T06:10:26.055Z",
-    "notes": "- fix(openclaw): 切換 wiki 用途改走 OpenClaw 熱套用，確認生效就不重啟閘道\n- fix(openclaw): 重啟閘道前先等 Telegram 啟動完成，避免 OpenClaw 2026.11.10 停機卡住約 5.5 分鐘\n- validated 新增 OpenClaw 2026.11.10\n- validated 新增 OpenClaw 2026.11.11",
+    "releaseDate": "2026-11-30T12:19:03.142Z",
+    "notes": "- fix: MCC 不再把 gateway token 複製到 .env.local，改為一律從 ~/.openclaw/openclaw.json 讀取（每次重連都會重讀）。gateway token 輪替或改成 SecretRef 後，MCC 會自動重新連線，不再因為 .env.local 留著舊值而斷線。\n- 首次啟動（bootstrap）與 install.sh 都不再寫入 OPENCLAW_TOKEN；已存在的 .env.local 不會被修改，手動設定的 OPENCLAW_TOKEN 仍然優先採用（store SecretRef 需要這樣設定）。",
     "artifacts": [
       {
         "platform": "linux",
         "arch": "x64",
-        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.3/mission-control-v0.5.3-linux-x64.tar.gz",
-        "sha256": "a0d411395f3e5aaf9477afb45b3c12673a3ec5c1e7f314312531e69a552636f2",
-        "size": 26925113
+        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.4/mission-control-v0.5.4-linux-x64.tar.gz",
+        "sha256": "f9d3126d720d842a6adde6cdecdb1d9352f9054132d9acda9fb3ae4e1e31d1ad",
+        "size": 26921683
       }
     ]
   },
   "history": [
+    {
+      "version": "0.5.3",
+      "mccVersion": "0.5.3",
+      "openclawVersion": "2026.11.11",
+      "validated": {
+        "openclaw": [
+          "2026.9.9",
+          "2026.10.2",
+          "2026.10.3",
+          "2026.10.5",
+          "2026.10.7",
+          "2026.10.8",
+          "2026.11.2",
+          "2026.11.6",
+          "2026.11.10",
+          "2026.11.11"
+        ],
+        "hermes": [
+          "0.21.5",
+          "v2026.9.24"
+        ]
+      },
+      "releaseDate": "2026-11-28T06:10:26.055Z"
+    },
     {
       "version": "0.5.1",
       "mccVersion": "0.5.1",
@@ -185,18 +209,6 @@
         ]
       },
       "releaseDate": "2026-10-13T17:39:05.594Z"
-    },
-    {
-      "version": "0.4.2",
-      "mccVersion": "0.4.2",
-      "openclawVersion": "2026.10.2",
-      "validated": {
-        "openclaw": [
-          "2026.9.9",
-          "2026.10.2"
-        ]
-      },
-      "releaseDate": "2026-10-13T15:19:51.795Z"
     }
   ]
 }
