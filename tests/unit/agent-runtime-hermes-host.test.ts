@@ -198,12 +198,19 @@ describe('Hermes selection, provisioning and health', () => {
   })
 })
 
+it('writes the OpenClaw gateway URLs without a token on first run', () => {
+  vi.spyOn(console, 'log').mockImplementation(() => {})
+  expect(bootstrapEnvLocal(state.home, capabilitiesFor('openclaw'))).toBe(true)
+  const env = readFileSync(join(state.home, '.env.local'), 'utf8')
+  expect(env).toMatch(/^OPENCLAW_GATEWAY_WS=ws:\/\/127\.0\.0\.1:18789$/m)
+  expect(env).toMatch(/^OPENCLAW_GATEWAY_HTTP=http:\/\/127\.0\.0\.1:18789$/m)
+  expect(env).not.toMatch(/^OPENCLAW_TOKEN=/m)
+})
+
 describe('Hermes dashboard capabilities and services', () => {
   it('blocks OpenClaw boot credentials and RPC while keeping a stable synthetic chat agent', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {})
-    const findToken = vi.fn(() => { throw new Error('OpenClaw config read') })
-    expect(bootstrapEnvLocal(state.home, capabilitiesFor('hermes'), findToken)).toBe(true)
-    expect(findToken).not.toHaveBeenCalled()
+    expect(bootstrapEnvLocal(state.home, capabilitiesFor('hermes'))).toBe(true)
     expect(readFileSync(join(state.home, '.env.local'), 'utf8')).toMatch(/^MCC_AGENT_RUNTIME=hermes$/m)
     expect(readFileSync(join(state.home, '.env.local'), 'utf8')).not.toContain('OPENCLAW_')
     expect(statSync(join(state.home, '.env.local')).mode & 0o777).toBe(0o600)

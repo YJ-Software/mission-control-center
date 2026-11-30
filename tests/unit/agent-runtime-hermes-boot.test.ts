@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { loadEnvConfig } from '@next/env'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { processMocks } from './helpers/offline-owner-mocks'
 import { stubHermesHome } from './helpers/hermes-test-home'
@@ -81,7 +82,7 @@ it('boots Hermes before accepting browser RPC and skips OpenClaw-only boot work'
   vi.stubEnv('HERMES_API_KEY', legacyKey)
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
   let gatewayKey: string
-  m.bootstrap.mockReturnValue(false)
+  m.bootstrap.mockReturnValue(true)
   m.listens.mockImplementation(() => {
     expect(existsSync(sidecar)).toBe(false)
     bootOrder.push('listen')
@@ -111,6 +112,9 @@ it('boots Hermes before accepting browser RPC and skips OpenClaw-only boot work'
   }))
 
   await import('../../server')
+  expect(m.bootstrap).toHaveBeenCalledExactlyOnceWith(process.cwd(), expect.objectContaining({ openclawSetup: false }))
+  expect(loadEnvConfig).toHaveBeenNthCalledWith(1, process.cwd())
+  expect(loadEnvConfig).toHaveBeenNthCalledWith(2, process.cwd(), undefined, console, true)
   await vi.waitFor(() => expect(m.listens).toHaveBeenCalledWith(0, '127.0.0.1'))
   await vi.waitFor(() => expect(m.schedule).toHaveBeenCalledWith({ skipLegacyCron: true }))
   await vi.waitFor(() => expect(m.installed).toHaveBeenCalledOnce())

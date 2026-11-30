@@ -49,15 +49,7 @@ import { cleanupHermesDbImportSidecars } from './src/lib/agent-runtime/hermes-db
 loadEnvConfig(process.cwd())
 const backend = agentRuntimeKind()
 const capabilities = capabilitiesFor(backend)
-if (bootstrapEnvLocal(process.cwd(), capabilities, () => {
-  try {
-    const configPath = join(homedir(), '.openclaw', 'openclaw.json')
-    const config = JSON.parse(readFileSync(configPath, 'utf8'))
-    return resolveSecretRef(config?.gateway?.auth?.token, { secrets: config?.secrets }).value ?? ''
-  } catch {
-    return ''
-  }
-})) {
+if (bootstrapEnvLocal(process.cwd(), capabilities)) {
   loadEnvConfig(process.cwd(), undefined, console, true)
 }
 
