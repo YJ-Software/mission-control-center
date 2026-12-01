@@ -7,7 +7,7 @@
  *   - memory.backend is the WRONG key. Real one is plugins.slots.memory.
  *   - Ollama needs a systemd user unit; nohup dies on logout.
  *   - bge-m3 is 1024d, must match memory-lancedb config.embedding.dimensions.
- *   - Pick an installer: prefer linuxbrew, fall back to apt for ollama.
+ *   - Pick an installer: prefer linuxbrew, fall back to the upstream Ollama installer.
  *
  * Each step is idempotent — if Ollama is already there, skip the install;
  * if openclaw.json already has the right shape, leave it alone.
@@ -25,6 +25,7 @@ import { eq } from 'drizzle-orm'
 import { applyPurposeToConfig, getPurpose } from '@/lib/wiki/purpose'
 import { ensurePluginConsented, realPluginProbe } from '@/lib/openclaw/plugin-consent'
 import { withLongRun } from '@/lib/long-running'
+import { installOllamaVendor } from '@/lib/system-update/ollama-install'
 
 const execFileAsync = promisify(execFile)
 
@@ -249,11 +250,7 @@ async function installOllama(progress: Progress): Promise<void> {
     return
   }
   progress('install-ollama', '未找到 brew，改用 ollama 官方 installer...')
-  await execFileAsync(
-    'bash',
-    ['-c', 'curl -fsSL https://ollama.com/install.sh | sh'],
-    { timeout: 600_000 },
-  )
+  await installOllamaVendor(600_000, message => progress('install-ollama', message))
 }
 
 function ensureOllamaUnit(progress: Progress): void {

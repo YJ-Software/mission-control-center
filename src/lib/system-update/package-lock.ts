@@ -129,8 +129,10 @@ export async function withPackageLock<T extends { code: number; stderr: string }
 export async function withAptTimeoutConfig<T>(seconds: number, run: (config: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'mcc-apt-'))
   const config = join(dir, 'apt.conf')
+  // Vendor scripts can have their own retry loops. Bound each nested APT wait.
+  const nestedTimeout = Math.min(seconds, 60)
   try {
-    writeFileSync(config, `DPkg::Lock::Timeout "${seconds}";\n`, { mode: 0o600 })
+    writeFileSync(config, `DPkg::Lock::Timeout "${nestedTimeout}";\n`, { mode: 0o600 })
     return await run(config)
   } finally {
     rmSync(dir, { recursive: true, force: true })

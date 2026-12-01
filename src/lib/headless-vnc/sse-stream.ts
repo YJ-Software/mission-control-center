@@ -157,9 +157,8 @@ export function createSSEStream(
             })
 
           try {
-            // Vendor scripts retry internally. Cap each nested APT wait.
             const result = aptScript
-              ? await withPackageLock(seconds => withAptTimeoutConfig(Math.min(seconds, 60), config => run(seconds, config)), reportWait, false)
+              ? await withPackageLock(seconds => withAptTimeoutConfig(seconds, config => run(seconds, config)), reportWait, false)
               : usesPackageTools && !autoRepair
                 ? await withPackageLock(run, reportWait)
                 : await run()

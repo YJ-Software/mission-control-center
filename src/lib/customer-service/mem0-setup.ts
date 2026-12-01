@@ -25,6 +25,7 @@ import { getServerEnv } from '@/lib/server-env'
 import { withLongRun } from '@/lib/long-running'
 import { runDpkgRepair, runNonInteractive, sudoNonInteractiveArgs } from '@/lib/system-update/dpkg-repair'
 import { withPackageLock } from '@/lib/system-update/package-lock'
+import { installOllamaVendor } from '@/lib/system-update/ollama-install'
 
 const execFileAsync = promisify(execFile)
 const OPENCLAW_CONFIG = join(homedir(), '.openclaw', 'openclaw.json')
@@ -219,7 +220,7 @@ async function runInstallSteps(progress: ProgressCallback): Promise<void> {
   if (!initial.find((c) => c.id === 'ollama')!.ready) {
     progress({ stage: 'install', step: 'ollama', message: 'installing ollama (curl install script)…' })
     try {
-      await execFileAsync('bash', ['-c', 'curl -fsSL https://ollama.com/install.sh | sh'], { timeout: 240000, env: getServerEnv() })
+      await installOllamaVendor(240_000, message => progress({ stage: 'log', step: 'ollama', message }))
       progress({ stage: 'install', step: 'ollama', message: 'ollama installed', ready: true })
     } catch (err: any) {
       progress({ stage: 'error', step: 'ollama', message: `ollama install failed: ${err?.stderr ?? err?.message}` })

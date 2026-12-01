@@ -1,9 +1,11 @@
 import { EventEmitter } from 'node:events'
+import { existsSync, readFileSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSSEStream } from '@/lib/headless-vnc/sse-stream'
 import { listLongRuns } from '@/lib/long-running'
 import { buildDpkgRepairPhase, buildSystemUpdatePhases } from '@/lib/system-update/apt'
+import { installOllamaVendor } from '@/lib/system-update/ollama-install'
 
 const { fakeSpawn, spawn, locks } = vi.hoisted(() => {
   const spawn = vi.fn()
@@ -130,6 +132,28 @@ describe('installer package lock', () => {
     await vi.advanceTimersByTimeAsync(1000)
     expect(await manual).toBe(2)
     expect(spawn.mock.calls[0][1]).toEqual(expect.arrayContaining(['dpkg', '--configure', '-a']))
+  })
+
+
+  it('waits before starting the Ollama vendor script and cleans up its APT configuration', async () => {
+    const report = vi.fn()
+    let aptConfig = ''
+    let configContents = ''
+    spawn.mockImplementationOnce((_cmd, args: string[]) => {
+      aptConfig = args.at(-1) ?? ''
+      configContents = readFileSync(aptConfig, 'utf8')
+      return fakeChild(0)
+    })
+    const result = installOllamaVendor(240_000, report)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(spawn.mock.calls.length).toBe(0)
+    expect(report).toHaveBeenCalledWith(expect.stringContaining('unattended-upgrades'))
+    locks.text = ''
+    await vi.advanceTimersByTimeAsync(1000)
+    await result
+    expect(spawn.mock.calls.length).toBe(1)
+    expect(configContents).toBe('DPkg::Lock::Timeout "2";\n')
+    expect(existsSync(aptConfig)).toBe(false)
   })
 
 })
