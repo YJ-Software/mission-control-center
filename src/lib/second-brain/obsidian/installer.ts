@@ -1,11 +1,15 @@
 import { execFileSync } from 'child_process'
+import { setTimeout as delay } from 'node:timers/promises'
 import crypto from 'crypto'
 import { getObsidianConfig, setObsidianConfig } from './config'
 import { getCouchdbAptSuite } from './couchdb-apt-suite'
+import { couchdbRequest } from './couchdb-http'
+import { isCouchDBServiceActive } from './service-manager'
 import os from 'os'
 import path from 'path'
 import fs from 'fs'
 import { sseEncode, createSSEStream } from '@/lib/headless-vnc'
+import type { InstallEvent, SSECommand } from '@/lib/headless-vnc/sse-stream'
 import { resolveHome, generatePassword } from '@/lib/headless-vnc'
 
 export type InstallTarget = 'obsidian' | 'couchdb' | 'headless-deps'
@@ -416,17 +420,6 @@ export function registerObsidianVault(vaultPath: string): void {
   fs.writeFileSync(configPath, JSON.stringify(config), 'utf8')
 }
 
-function waitForCouchDB(url: string, user: string, password: string, maxRetries = 30): void {
-  for (let i = 0; i < maxRetries; i++) {
-    try {
-      execFileSync('curl', ['-sf', '-u', `${user}:${password}`, `${url}/_up`], { timeout: 5000 })
-      return
-    } catch {
-      execFileSync('sleep', ['2'], { timeout: 5000 })
-    }
-  }
-}
-
 export function uninstallObsidian(deleteData = false): ReadableStream<Uint8Array> {
   const homeDir = os.homedir()
   const unitDir = path.join(homeDir, '.config/systemd/user')
@@ -585,155 +578,217 @@ function updateLiveSyncConfig(couchdbUrl: string, user: string, password: string
   } catch {}
 }
 
-/** Build the couchdb-init.sh equivalent commands (from obsidian-livesync official setup) */
-function buildCouchDBInitCommands(couchdbUrl: string, user: string, password: string): { label: string; cmd: string; args: string[] }[] {
-  const node = '_local'
-  const auth = `${user}:${password}`
+const COUCHDB_BIND_ADDRESS = '0.0.0.0'
+const COUCHDB_CONTAINER = 'couchdb-for-ols'
+let couchdbInstallRunning = false
 
-  return [
-    // Single node setup
-    { label: 'Configuring single node setup', cmd: 'curl', args: ['-sf', '-X', 'POST', `${couchdbUrl}/_cluster_setup`, '-H', 'Content-Type: application/json', '-d', JSON.stringify({ action: 'enable_single_node', username: user, password, bind_address: '0.0.0.0', port: 5984, singlenode: true }), '-u', auth] },
-    // Require valid user
-    { label: 'Setting require_valid_user (chttpd)', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/chttpd/require_valid_user`, '-H', 'Content-Type: application/json', '-d', '"true"', '-u', auth] },
-    { label: 'Setting require_valid_user (chttpd_auth)', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/chttpd_auth/require_valid_user`, '-H', 'Content-Type: application/json', '-d', '"true"', '-u', auth] },
-    // HTTP auth
-    { label: 'Setting WWW-Authenticate header', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/httpd/WWW-Authenticate`, '-H', 'Content-Type: application/json', '-d', '"Basic realm=\\"couchdb\\""', '-u', auth] },
-    // Enable CORS
-    { label: 'Enabling CORS (httpd)', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/httpd/enable_cors`, '-H', 'Content-Type: application/json', '-d', '"true"', '-u', auth] },
-    { label: 'Enabling CORS (chttpd)', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/chttpd/enable_cors`, '-H', 'Content-Type: application/json', '-d', '"true"', '-u', auth] },
-    // Max sizes for LiveSync
-    { label: 'Setting max_http_request_size (4GB)', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/chttpd/max_http_request_size`, '-H', 'Content-Type: application/json', '-d', '"4294967296"', '-u', auth] },
-    { label: 'Setting max_document_size (50MB)', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/couchdb/max_document_size`, '-H', 'Content-Type: application/json', '-d', '"50000000"', '-u', auth] },
-    // CORS credentials & origins
-    { label: 'Enabling CORS credentials', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/cors/credentials`, '-H', 'Content-Type: application/json', '-d', '"true"', '-u', auth] },
-    { label: 'Setting CORS origins', cmd: 'curl', args: ['-sf', '-X', 'PUT', `${couchdbUrl}/_node/${node}/_config/cors/origins`, '-H', 'Content-Type: application/json', '-d', '"app://obsidian.md,capacitor://localhost,http://localhost"', '-u', auth] },
+function couchdbPasswordVerifier(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex')
+  const iterations = 600_000
+  const hash = crypto.pbkdf2Sync(password, salt, iterations, 32, 'sha256').toString('hex')
+  return `-pbkdf2:sha256-${hash},${salt},${iterations}`
+}
+
+function couchdbPackageNeedsConfigure(): boolean {
+  try {
+    const status = execFileSync('dpkg-query', ['-W', '-f=${Status}', 'couchdb'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000,
+    }).trim().split(/\s+/).at(-1)
+    return status === 'half-configured' || status === 'unpacked'
+  } catch {
+    return false
+  }
+}
+
+async function waitForCouchDB(
+  method: 'apt' | 'docker', url: string, user: string, password: string,
+  builtinAdminVerifier: string | undefined,
+): Promise<void> {
+  let reason = ''
+  for (let attempt = 0; attempt < 30; attempt++) {
+    try {
+      const response = await couchdbRequest(url, '/_up', user, password)
+      await response.body?.cancel()
+      reason = `/_up returned HTTP ${response.status}`
+      if (response.status === 200) {
+        if (isCouchDBServiceActive(method)) return
+        reason = `${method === 'apt' ? 'couchdb.service' : COUCHDB_CONTAINER} is inactive`
+      } else if (builtinAdminVerifier && user !== 'admin' && [401, 403].includes(response.status)) {
+        // The Apache package only creates an account named "admin".
+        const bootstrap = await couchdbRequest(url, '/_up', 'admin', password)
+        await bootstrap.body?.cancel()
+        if (bootstrap.status === 200 && isCouchDBServiceActive(method)) {
+          const created = await couchdbRequest(url, `/_node/_local/_config/admins/${encodeURIComponent(user)}`, 'admin', password, {
+            method: 'PUT', body: JSON.stringify(builtinAdminVerifier),
+          })
+          await created.body?.cancel()
+          if (!created.ok) throw new Error(`Configuring the CouchDB administrator failed (HTTP ${created.status})`)
+        }
+      }
+    } catch (err) {
+      reason = err instanceof Error ? err.message : 'CouchDB request failed'
+    }
+    if (attempt < 29) await delay(2000)
+  }
+  throw new Error(`CouchDB readiness check timed out: ${reason}`)
+}
+
+/** Configure the CouchDB settings required by obsidian-livesync. */
+async function configureCouchDB(
+  url: string, user: string, password: string, database: string,
+  enqueue: (event: InstallEvent) => void,
+): Promise<void> {
+  const setup = async (label: string, endpoint: string, method: string, value?: unknown) => {
+    enqueue({ type: 'progress', data: label })
+    let response: Response
+    try {
+      response = await couchdbRequest(url, endpoint, user, password, {
+        method, body: value === undefined ? undefined : JSON.stringify(value),
+      })
+      await response.body?.cancel()
+    } catch {
+      throw new Error(`${label} failed: CouchDB did not respond`)
+    }
+    if (!response.ok && !(value === undefined && response.status === 412)) {
+      throw new Error(`${label} failed: CouchDB returned HTTP ${response.status}`)
+    }
+  }
+
+  // The package's postinst uses the verifier in its own curl calls. Ensure the
+  // system databases exist with authenticated requests using the actual password.
+  // Set n before creating the databases on Docker's default configuration.
+  const nodeConfig = '/_node/_local/_config'
+  await setup('Configuring single-node replication', `${nodeConfig}/cluster/n`, 'PUT', '1')
+  for (const systemDb of ['_users', '_replicator']) {
+    await setup(`Ensuring system database: ${systemDb}`, `/${systemDb}`, 'PUT')
+  }
+  const settings = [
+    ['chttpd/require_valid_user', 'true'],
+    ['chttpd_auth/require_valid_user', 'true'],
+    ['httpd/WWW-Authenticate', 'Basic realm="couchdb"'],
+    ['httpd/enable_cors', 'true'],
+    ['chttpd/enable_cors', 'true'],
+    ['chttpd/max_http_request_size', '4294967296'],
+    ['couchdb/max_document_size', '50000000'],
+    ['cors/credentials', 'true'],
+    ['cors/origins', 'app://obsidian.md,capacitor://localhost,http://localhost'],
   ]
+  for (const [setting, value] of settings) {
+    await setup(`Setting CouchDB ${setting}`, `${nodeConfig}/${setting}`, 'PUT', value)
+  }
+  await setup(`Creating database: ${database}`, `/${database}`, 'PUT')
 }
 
 export function installCouchDB(method: 'docker' | 'apt'): ReadableStream<Uint8Array> {
   const user = getObsidianConfig('couchdb_user')
-  let password = getObsidianConfig('couchdb_password')
-  if (!password) {
-    password = generatePassword()
-    setObsidianConfig('couchdb_password', password)
-  }
+  const password = getObsidianConfig('couchdb_password') || generatePassword()
   const database = getObsidianConfig('couchdb_database')
   const couchdbUrl = getObsidianConfig('couchdb_url')
   const dataDir = resolveHome(getObsidianConfig('couchdb_data_dir'))
-  const etcDir = `${dataDir}/../couchdb-etc`
-  // Validate URL format to prevent injection
-  try { new URL(couchdbUrl) } catch { throw new Error('Invalid CouchDB URL') }
+  const etcDir = path.resolve(dataDir, '../couchdb-etc')
+  const commands: SSECommand[] = []
+  let tempDir: string | undefined
+  let ownsInstall = false
+  let verifier: string | undefined
+  let cookie: string | undefined
+  const auth = Buffer.from(`${user}:${password}`).toString('base64')
+  const adminAuth = Buffer.from(`admin:${password}`).toString('base64')
 
-  // LiveSync requirement: lowercase letters, digits, underscore only; cannot start with _
-  if (!/^[a-z][a-z0-9_]*$/.test(database)) {
-    throw new Error('Invalid database name: use only lowercase letters, digits, and underscores; cannot start with _')
-  }
-
-  // Ensure data and config directories exist
-  fs.mkdirSync(dataDir, { recursive: true })
-  fs.mkdirSync(path.resolve(etcDir), { recursive: true })
-
-  const currentUser = os.userInfo().username
-  const containerName = 'couchdb-for-ols'
-  const repoDir = method === 'apt' ? fs.mkdtempSync(path.join(os.tmpdir(), 'mcc-couchdb-')) : ''
-
-  const commands: { label: string; cmd: string; args: string[]; optional?: boolean }[] = method === 'docker'
-    ? [
-        { label: 'Adding user to docker group', cmd: 'sudo', args: ['usermod', '-aG', 'docker', currentUser] },
-        { label: 'Removing existing container (if any)', cmd: 'sudo', args: ['docker', 'rm', '-f', containerName], optional: true },
-        { label: 'Removing legacy couchdb container (if any)', cmd: 'sudo', args: ['docker', 'rm', '-f', 'couchdb'], optional: true },
-        { label: 'Pulling CouchDB Docker image', cmd: 'sudo', args: ['docker', 'pull', 'couchdb:latest'] },
-        { label: 'Starting CouchDB container', cmd: 'sudo', args: [
-          'docker', 'run', '-d',
-          '--name', containerName,
-          '-e', `COUCHDB_USER=${user}`,
-          '-e', `COUCHDB_PASSWORD=${password}`,
-          '-v', `${dataDir}:/opt/couchdb/data`,
-          '-v', `${path.resolve(etcDir)}:/opt/couchdb/etc/local.d`,
-          '-p', '5984:5984',
-          '--restart', 'unless-stopped',
-          'couchdb:latest',
-        ] },
-      ]
-    : [
-        { label: 'Downloading CouchDB repository key', cmd: 'curl', args: ['-fsSL', '-o', path.join(repoDir, 'couchdb-keys.asc'), 'https://couchdb.apache.org/repo/keys.asc'] },
-        { label: 'Dearmoring GPG key', cmd: 'gpg', args: ['--batch', '--dearmor', '-o', path.join(repoDir, 'couchdb-archive-keyring.gpg'), path.join(repoDir, 'couchdb-keys.asc')] },
-        { label: 'Installing GPG key', cmd: 'sudo', args: ['install', '-m', '0644', path.join(repoDir, 'couchdb-archive-keyring.gpg'), '/usr/share/keyrings/couchdb-archive-keyring.gpg'] },
-        { label: 'Updating apt repositories', cmd: 'sudo', args: ['apt', 'update'] },
-        { label: 'Installing CouchDB', cmd: 'sudo', args: ['apt', 'install', '-y', 'couchdb'] },
-      ]
-
-  // For apt method, write the sources list file before running commands
-  if (repoDir) {
-    const { suite, codename } = getCouchdbAptSuite()
-    fs.writeFileSync(
-      path.join(repoDir, 'couchdb.list'),
-      `deb [signed-by=/usr/share/keyrings/couchdb-archive-keyring.gpg] https://apache.jfrog.io/artifactory/couchdb-deb/ ${suite} main\n`
-    )
-    commands.splice(3, 0, {
-      label: `Adding CouchDB apt repository (${suite}${suite === codename ? '' : `, fallback for ${codename || 'missing OS codename'}`})`,
-      cmd: 'sudo',
-      args: ['install', '-m', '0644', path.join(repoDir, 'couchdb.list'), '/etc/apt/sources.list.d/couchdb.list'],
-    })
-  }
-
-  const encoder = new TextEncoder()
-  const stream = createSSEStream(commands, { name: `CouchDB 安裝（${method}）` })
-  const reader = stream.getReader()
-  return new ReadableStream({
-    async pull(controller) {
-      const { done, value } = await reader.read()
-      if (done) {
-        if (repoDir) fs.rmSync(repoDir, { recursive: true, force: true })
-        // Wait for CouchDB to be ready after install
-        controller.enqueue(encoder.encode(sseEncode({ type: 'progress', data: 'Waiting for CouchDB to be ready...' })))
-        try {
-          waitForCouchDB(couchdbUrl, user, password)
-          controller.enqueue(encoder.encode(sseEncode({ type: 'log', data: 'CouchDB is ready' })))
-        } catch {
-          controller.enqueue(encoder.encode(sseEncode({ type: 'error', data: 'CouchDB readiness check timed out' })))
-          controller.close()
-          return
-        }
-
-        // Run couchdb-init.sh equivalent configuration (from obsidian-livesync official setup)
-        const initCommands = buildCouchDBInitCommands(couchdbUrl, user, password)
-        for (const { label, cmd, args } of initCommands) {
-          controller.enqueue(encoder.encode(sseEncode({ type: 'progress', data: label })))
-          try {
-            execFileSync(cmd, args, { timeout: 15000, env: { ...process.env } })
-            controller.enqueue(encoder.encode(sseEncode({ type: 'log', data: `✓ ${label}` })))
-          } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : String(err)
-            controller.enqueue(encoder.encode(sseEncode({ type: 'log', data: `⚠ ${label}: ${message}` })))
-          }
-        }
-
-        // Create the LiveSync database (ignore if already exists)
-        controller.enqueue(encoder.encode(sseEncode({ type: 'progress', data: `Creating database: ${database}` })))
-        try {
-          const result = execFileSync('curl', ['-s', '-X', 'PUT', `${couchdbUrl}/${database}`, '-u', `${user}:${password}`], { timeout: 10000, encoding: 'utf8' })
-          if (result.includes('"ok":true') || result.includes('file_exists')) {
-            const msg = result.includes('file_exists') ? `✓ Database "${database}" already exists` : `✓ Database "${database}" created`
-            controller.enqueue(encoder.encode(sseEncode({ type: 'log', data: msg })))
-          } else {
-            controller.enqueue(encoder.encode(sseEncode({ type: 'log', data: `⚠ Database creation: ${result}` })))
-          }
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : String(err)
-          controller.enqueue(encoder.encode(sseEncode({ type: 'log', data: `⚠ Database creation: ${message}` })))
-        }
-
-        // Update LiveSync plugin config if it exists in the vault
-        updateLiveSyncConfig(couchdbUrl, user, password, database)
-
-        setObsidianConfig('couchdb_installed', 'true')
-        setObsidianConfig('couchdb_install_method', method)
-        controller.enqueue(encoder.encode(sseEncode({ type: 'done', data: 'Installation complete' })))
-        controller.close()
-        return
+  return createSSEStream(commands, {
+    name: `CouchDB 安裝（${method}）`,
+    skipAptSelfHeal: true,
+    redact(data) {
+      for (const secret of [password, encodeURIComponent(password), auth, adminAuth, verifier, cookie]) {
+        if (secret) data = data.replaceAll(secret, '[redacted]')
       }
-      controller.enqueue(value)
+      return data
+    },
+    onBefore() {
+      if (couchdbInstallRunning) throw new Error('A CouchDB installation is already running')
+      couchdbInstallRunning = ownsInstall = true
+      setObsidianConfig('couchdb_installed', 'false')
+      setObsidianConfig('couchdb_password', password)
+
+      // LiveSync requires lowercase database names that do not start with "_".
+      if (!/^[a-z][a-z0-9_]*$/.test(database)) {
+        throw new Error('Invalid database name: start with a lowercase letter and use only lowercase letters, digits, and underscores')
+      }
+      if (!['http:', 'https:'].includes(new URL(couchdbUrl).protocol)) throw new Error('Invalid CouchDB URL')
+
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcc-couchdb-'))
+      if (method === 'docker') {
+        if (/[\r\n]/.test(user + password)) throw new Error('CouchDB credentials must fit on a single line')
+        fs.mkdirSync(dataDir, { recursive: true })
+        fs.mkdirSync(etcDir, { recursive: true })
+        const envFile = path.join(tempDir, 'docker.env')
+        fs.writeFileSync(envFile, `COUCHDB_USER=${user}\nCOUCHDB_PASSWORD=${password}\n`, { mode: 0o600 })
+        commands.push(
+          { label: 'Adding user to docker group', cmd: 'sudo', args: ['usermod', '-aG', 'docker', os.userInfo().username] },
+          { label: 'Removing existing container (if any)', cmd: 'sudo', args: ['docker', 'rm', '-f', COUCHDB_CONTAINER], optional: true },
+          { label: 'Removing legacy couchdb container (if any)', cmd: 'sudo', args: ['docker', 'rm', '-f', 'couchdb'], optional: true },
+          { label: 'Pulling CouchDB Docker image', cmd: 'sudo', args: ['docker', 'pull', 'couchdb:latest'] },
+          { label: 'Starting CouchDB container', cmd: 'sudo', args: [
+            'docker', 'run', '-d',
+            '--name', COUCHDB_CONTAINER,
+            '--env-file', envFile,
+            '-v', `${dataDir}:/opt/couchdb/data`,
+            '-v', `${etcDir}:/opt/couchdb/etc/local.d`,
+            '-p', '5984:5984',
+            '--restart', 'unless-stopped',
+            'couchdb:latest',
+          ] },
+        )
+      } else {
+        const { suite, codename } = getCouchdbAptSuite()
+        const source = path.join(tempDir, 'couchdb.list')
+        const key = path.join(tempDir, 'couchdb-keys.asc')
+        const keyring = path.join(tempDir, 'couchdb-archive-keyring.gpg')
+        fs.writeFileSync(source, `deb [signed-by=/usr/share/keyrings/couchdb-archive-keyring.gpg] https://apache.jfrog.io/artifactory/couchdb-deb/ ${suite} main\n`)
+
+        // Apache's postinst passes the debconf value to curl in argv. CouchDB
+        // accepts a native salted verifier in its ini file, so seed that value
+        // to keep the actual MCC-managed password out of process arguments.
+        verifier = couchdbPasswordVerifier(password)
+        cookie = crypto.randomBytes(32).toString('hex')
+        const preseed = [
+          'couchdb couchdb/mode select standalone',
+          `couchdb couchdb/bindaddress string ${COUCHDB_BIND_ADDRESS}`,
+          `couchdb couchdb/cookie string ${cookie}`,
+          `couchdb couchdb/adminpass password ${verifier}`,
+          `couchdb couchdb/adminpass_again password ${verifier}`,
+          '',
+        ].join('\n')
+        const packageCommand = couchdbPackageNeedsConfigure()
+          ? { label: 'Configuring the unpacked CouchDB package', cmd: 'sudo', args: ['-n', 'dpkg', '--configure', 'couchdb'] }
+          : { label: 'Installing CouchDB', cmd: 'sudo', args: ['-n', 'apt-get', 'install', '-y', 'couchdb'] }
+        commands.push(
+          { label: 'Downloading CouchDB repository key', cmd: 'curl', args: ['-fsSL', '-o', key, 'https://couchdb.apache.org/repo/keys.asc'] },
+          { label: 'Dearmoring GPG key', cmd: 'gpg', args: ['--batch', '--dearmor', '-o', keyring, key] },
+          { label: 'Installing GPG key', cmd: 'sudo', args: ['-n', 'install', '-m', '0644', keyring, '/usr/share/keyrings/couchdb-archive-keyring.gpg'] },
+          { label: `Adding CouchDB apt repository (${suite}${suite === codename ? '' : `, fallback for ${codename || 'missing OS codename'}`})`, cmd: 'sudo', args: ['-n', 'install', '-m', '0644', source, '/etc/apt/sources.list.d/couchdb.list'] },
+          { label: 'Updating apt repositories', cmd: 'sudo', args: ['-n', 'apt-get', 'update'] },
+          { label: 'Preseeding standalone CouchDB', cmd: 'sudo', args: ['-n', 'debconf-set-selections'], input: preseed },
+          packageCommand,
+          { label: 'Starting CouchDB service', cmd: 'sudo', args: ['-n', 'systemctl', 'start', 'couchdb.service'] },
+        )
+      }
+    },
+    async onAfter(enqueue) {
+      enqueue({ type: 'progress', data: 'Waiting for CouchDB to be ready...' })
+      await waitForCouchDB(method, couchdbUrl, user, password, verifier)
+      await configureCouchDB(couchdbUrl, user, password, database, enqueue)
+      await waitForCouchDB(method, couchdbUrl, user, password, verifier)
+      updateLiveSyncConfig(couchdbUrl, user, password, database)
+      setObsidianConfig('couchdb_install_method', method)
+      setObsidianConfig('couchdb_installed', 'true')
+      enqueue({ type: 'log', data: 'CouchDB is ready' })
+    },
+    onFinally() {
+      try {
+        if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true })
+      } finally {
+        if (ownsInstall) couchdbInstallRunning = false
+      }
     },
   })
 }

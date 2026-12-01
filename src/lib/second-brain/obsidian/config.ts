@@ -6,6 +6,7 @@ import { db } from '@/lib/db'
 import { settings } from '@/lib/schema'
 import { eq } from 'drizzle-orm'
 import { detectHeadlessDeps } from '@/lib/headless-vnc'
+import { couchdbRequest } from './couchdb-http'
 
 // Fresh-install defaults — wiki vault is the canonical home. Capture skills
 // will land their raw/ + transcripts/ inside the wiki vault, sibling to
@@ -125,13 +126,25 @@ export function detectComponents(): DetectedComponents {
 }
 
 /** Auto-update DB flags based on detected components */
-export function autoDetectInstalled(): DetectedComponents {
+export async function autoDetectInstalled(): Promise<DetectedComponents> {
   const detected = detectComponents()
   if (getObsidianConfig('installed') !== 'true' && detected.obsidian) {
     setObsidianConfig('installed', 'true')
   }
-  if (getObsidianConfig('couchdb_installed') !== 'true' && detected.couchdb) {
-    setObsidianConfig('couchdb_installed', 'true')
+  // Respect an explicit install/uninstall result, including an in-flight or
+  // failed install. A container or unit can exist before CouchDB is ready.
+  const couchdbFlag = () => db.select().from(settings).where(eq(settings.key, 'obsidian.couchdb_installed')).get()
+  if (detected.couchdb && !couchdbFlag()) {
+    try {
+      const response = await couchdbRequest(
+        getObsidianConfig('couchdb_url'), '/_up',
+        getObsidianConfig('couchdb_user'), getObsidianConfig('couchdb_password'),
+      )
+      await response.body?.cancel()
+      if (response.status === 200 && !couchdbFlag()) setObsidianConfig('couchdb_installed', 'true')
+    } catch {
+      // A detected component can still be starting or require different credentials.
+    }
   }
   return detected
 }

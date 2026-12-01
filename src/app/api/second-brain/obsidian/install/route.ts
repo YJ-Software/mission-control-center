@@ -25,6 +25,9 @@ export async function POST(req: NextRequest) {
   } else if (target === 'headless-deps') {
     stream = installHeadlessDeps(locale)
   } else if (target === 'couchdb') {
+    if (method !== undefined && method !== 'docker' && method !== 'apt') {
+      return Response.json({ error: 'invalid CouchDB install method' }, { status: 400 })
+    }
     stream = installCouchDB(method ?? 'docker')
   } else {
     return new Response(JSON.stringify({ error: 'invalid target' }), {

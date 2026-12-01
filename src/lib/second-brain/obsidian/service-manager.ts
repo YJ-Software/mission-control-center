@@ -30,7 +30,7 @@ function isDockerCouchDB(): boolean {
 
 function runQuiet(cmd: string, args: string[]): string {
   try {
-    return execFileSync(cmd, args, { encoding: 'utf8', timeout: 5000 }).trim()
+    return execFileSync(cmd, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   } catch {
     return ''
   }
@@ -42,20 +42,28 @@ function runDocker(args: string[]): string {
   return runQuiet('sudo', ['docker', ...args])
 }
 
+export function isCouchDBServiceActive(method: 'apt' | 'docker'): boolean {
+  if (method === 'docker') {
+    return runDocker(['inspect', '--format={{.State.Running}}', 'couchdb-for-ols']) === 'true'
+  }
+  return runQuiet('systemctl', ['is-active', SYSTEMD_UNITS.couchdb]) === 'active'
+}
+
 export function getServiceStatus(name: Exclude<ServiceName, 'all'>): ServiceStatus {
   if (name === 'couchdb' && isDockerCouchDB()) {
     return getDockerCouchDBStatus()
   }
 
   const unit = SYSTEMD_UNITS[name]
-  const isActive = runQuiet('systemctl', ['--user', 'is-active', unit]) === 'active'
+  const scope = name === 'couchdb' ? [] : ['--user']
+  const isActive = runQuiet('systemctl', [...scope, 'is-active', unit]) === 'active'
 
   let pid: number | undefined
   let memoryMB: number | undefined
   let uptime: string | undefined
 
   if (isActive) {
-    const pidStr = runQuiet('systemctl', ['--user', 'show', unit, '--property=MainPID', '--value'])
+    const pidStr = runQuiet('systemctl', [...scope, 'show', unit, '--property=MainPID', '--value'])
     pid = pidStr ? parseInt(pidStr) : undefined
 
     if (pid && pid > 0) {
@@ -126,6 +134,8 @@ export async function serviceAction(
       } catch {
         execFileSync('sudo', ['docker', action, 'couchdb-for-ols'], { timeout: 15000 })
       }
+    } else if (name === 'couchdb') {
+      execFileSync('sudo', ['-n', 'systemctl', action, SYSTEMD_UNITS.couchdb], { timeout: 15000 })
     } else {
       const unit = SYSTEMD_UNITS[name]
       execFileSync('systemctl', ['--user', action, unit], { timeout: 15000 })

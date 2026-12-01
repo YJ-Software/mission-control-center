@@ -13,7 +13,7 @@ import { resolveHome } from '@/lib/headless-vnc'
 
 export async function GET() {
   try {
-    const detected = autoDetectInstalled()
+    const detected = await autoDetectInstalled()
     // Auto-repair: ensure openbox service/config exist for existing installations
     if (detected.obsidian && detected.openbox) {
       ensureOpenboxSetup()

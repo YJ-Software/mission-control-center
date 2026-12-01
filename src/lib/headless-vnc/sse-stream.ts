@@ -1,5 +1,6 @@
 // src/lib/headless-vnc/sse-stream.ts
 import { spawn } from 'child_process'
+import { createInterface } from 'node:readline'
 import { registerLongRun, unregisterLongRun, updateLongRun } from '@/lib/long-running'
 import { DPKG_REPAIR_ARGS, DPKG_REPAIR_LABEL, isAptCommand, isDpkgRepairCommand, withAptNonInteractive } from '@/lib/system-update/dpkg-repair'
 import { invalidateAptCheck } from '@/lib/system-update/check'
@@ -19,6 +20,7 @@ export interface SSECommand {
   args: string[]
   optional?: boolean
   env?: Record<string, string>
+  input?: string
 }
 
 /**
@@ -64,6 +66,10 @@ export function createSSEStream(
   opts?: {
     onBefore?: (enqueue: (event: InstallEvent) => void) => Promise<void> | void
     onAfter?: (enqueue: (event: InstallEvent) => void) => Promise<void> | void
+    onFinally?: () => void
+    redact?: (data: string) => string
+    // Callers with package-specific recovery must seed answers before dpkg runs.
+    skipAptSelfHeal?: boolean
     /** 登記為長時間作業時的名稱（重啟被 409 時顯示給操作者）；未給就用第一步的 label */
     name?: string
     /** 指令裡看不出 apt、但實際會跑 apt 的流程（例如第三方安裝腳本）設 true */
@@ -71,13 +77,14 @@ export function createSSEStream(
   },
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
-  const commands = withAptSelfHeal(inputCommands, opts?.aptSelfHeal)
+  const commands = opts?.skipAptSelfHeal ? inputCommands : withAptSelfHeal(inputCommands, opts?.aptSelfHeal)
   const runName = opts?.name ?? inputCommands[0]?.label ?? 'setup'
 
   return new ReadableStream({
     async start(controller) {
       const enqueue = (event: InstallEvent) => {
-        try { controller.enqueue(encoder.encode(sseEncode(event))) } catch {}
+        const data = opts?.redact ? opts.redact(event.data) : event.data
+        try { controller.enqueue(encoder.encode(sseEncode({ ...event, data }))) } catch {}
       }
 
       // 整段串流（含 onBefore/onAfter）都登記為長時間作業：MCC 自己的重啟路徑看到就 409。
@@ -91,7 +98,7 @@ export function createSSEStream(
         if (opts?.onBefore) await opts.onBefore(enqueue)
 
         for (let i = 0; i < commands.length; i++) {
-          const { label, cmd, args: rawArgs, optional, env } = commands[i]
+          const { label, cmd, args: rawArgs, optional, env, input } = commands[i]
           enqueue({ type: 'progress', data: `[${i + 1}/${commands.length}] ${label}` })
           updateLongRun(runId, { step: label })
 
@@ -101,7 +108,7 @@ export function createSSEStream(
           try {
             await new Promise<void>((resolve, reject) => {
               const proc = spawn(cmd, args, {
-                stdio: ['ignore', 'pipe', 'pipe'],
+                stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
                 env: {
                   ...process.env,
                   DEBIAN_FRONTEND: 'noninteractive',
@@ -116,26 +123,42 @@ export function createSSEStream(
               // exit 時就清掉 PID（close 可能因孫行程握著 stdout 延後很久）：PID 只在子行程活著時存在，
               // 死 PID 清理才不會把仍在進行的串流整筆註銷；登記項本身留到串流結束才註銷
               proc.on('exit', () => updateLongRun(runId, { pid: null }))
-              proc.stdout?.on('data', (chunk: Buffer) => {
-                for (const line of chunk.toString().split('\n').filter(Boolean)) {
-                  enqueue({ type: 'log', data: line })
-                }
-              })
-              proc.stderr?.on('data', (chunk: Buffer) => {
-                for (const line of chunk.toString().split('\n').filter(Boolean)) {
-                  enqueue({ type: 'log', data: `[stderr] ${line}` })
-                }
-              })
-              proc.on('close', (code) => {
+              const stderr: string[] = []
+              if (proc.stdout) {
+                createInterface({ input: proc.stdout, crlfDelay: Infinity }).on('line', (line) => {
+                  if (line) enqueue({ type: 'log', data: line })
+                })
+              }
+              if (proc.stderr) {
+                createInterface({ input: proc.stderr, crlfDelay: Infinity }).on('line', (line) => {
+                  if (!line.trim()) return
+                  const safeLine = opts?.redact ? opts.redact(line) : line
+                  stderr.push(safeLine.slice(-500))
+                  if (stderr.length > 5) stderr.shift()
+                  enqueue({ type: 'log', data: `[stderr] ${safeLine}` })
+                })
+              }
+              proc.on('close', (code, signal) => {
                 updateLongRun(runId, { pid: null })
                 if (code === 0) resolve()
-                else reject(new Error(`Command failed with exit code ${code}`))
+                else {
+                  const reason = stderr.length ? `\n${stderr.join('\n')}` : ''
+                  const status = signal ? `signal ${signal}` : `exit code ${code}`
+                  reject(new Error(`${label} failed with ${status}${reason}`))
+                }
               })
               proc.on('error', reject)
+              if (input !== undefined) {
+                proc.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+                  // On early exit the command's stderr is more useful than EPIPE.
+                  if (err.code !== 'EPIPE') reject(err)
+                })
+                proc.stdin?.end(input)
+              }
             })
-          } catch (err: any) {
+          } catch (err) {
             if (optional) {
-              enqueue({ type: 'log', data: `↑ Optional step failed: ${err.message}` })
+              enqueue({ type: 'log', data: `↑ Optional step failed: ${err instanceof Error ? err.message : String(err)}` })
             } else {
               throw err
             }
@@ -147,13 +170,15 @@ export function createSSEStream(
         enqueue({ type: 'done', data: 'Installation complete' })
         // Give the browser time to read the done event before closing
         await new Promise(r => setTimeout(r, 500))
-      } catch (err: any) {
-        enqueue({ type: 'error', data: err.message ?? String(err) })
+      } catch (err) {
+        enqueue({ type: 'error', data: err instanceof Error ? err.message : String(err) })
         await new Promise(r => setTimeout(r, 500))
       } finally {
         if (ranApt) invalidateAptCheck()
         if (longRunId !== null) unregisterLongRun(longRunId)
-        controller.close()
+        try { opts?.onFinally?.() } finally {
+          try { controller.close() } catch {}
+        }
       }
     },
   })
