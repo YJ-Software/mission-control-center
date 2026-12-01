@@ -1,4 +1,5 @@
 import { test, expect } from './fixtures/login'
+import { waitForInstallOutcome } from './utils/install-outcome'
 
 /**
  * Full lifecycle smoke test for the /browser installer (headless Chrome +
@@ -22,7 +23,6 @@ const PURGE_TIMEOUT = 5 * 60 * 1000
 const FORCE = { force: true } as const
 
 const installBtnName = '開始安裝'
-const installDone = '安裝完成！'
 const uninstallBtnName = '解除安裝瀏覽器'
 const confirmUninstall = '確定解除安裝'
 const uninstallDone = '解除安裝完成'
@@ -37,6 +37,8 @@ test.describe('Browser (headless Chrome + VNC) setup', () => {
     // the 總覽 sub-tab. The rest of the lifecycle plays out within it.
     await page.getByRole('tab', { name: '總覽' }).click()
 
+    const installDone = page.getByText('安裝完成！', { exact: true })
+    const installError = page.getByText(/^ERROR: /)
     const installBtn = page.getByRole('button', { name: installBtnName })
     const uninstallBtn = page.getByRole('button', { name: uninstallBtnName })
 
@@ -53,7 +55,7 @@ test.describe('Browser (headless Chrome + VNC) setup', () => {
     // --- First install ---
     await expect(installBtn).toBeVisible({ timeout: 10_000 })
     await installBtn.click(FORCE)
-    await expect(page.getByText(installDone)).toBeVisible({ timeout: INSTALL_TIMEOUT })
+    await waitForInstallOutcome(installDone, installError, INSTALL_TIMEOUT)
     // Install panel auto-navigates to the dashboard ~2s after done; the
     // uninstall control then becomes available.
     await expect(uninstallBtn).toBeVisible({ timeout: 30_000 })
@@ -67,7 +69,7 @@ test.describe('Browser (headless Chrome + VNC) setup', () => {
     // --- Second install (idempotency) ---
     await expect(installBtn).toBeVisible({ timeout: 10_000 })
     await installBtn.click(FORCE)
-    await expect(page.getByText(installDone)).toBeVisible({ timeout: INSTALL_TIMEOUT })
+    await waitForInstallOutcome(installDone, installError, INSTALL_TIMEOUT)
 
     // The install must leave Chrome re-loading the OpenCLI extension on every
     // start. Without it the browser looks healthy and every opencli browser

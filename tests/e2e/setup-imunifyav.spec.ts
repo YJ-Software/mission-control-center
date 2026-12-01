@@ -1,4 +1,5 @@
 import { test, expect } from './fixtures/login'
+import { waitForInstallOutcome } from './utils/install-outcome'
 
 /**
  * Full lifecycle smoke test for ImunifyAV installer.
@@ -29,20 +30,22 @@ test.describe('ImunifyAV setup flow', () => {
     // Normalize starting state: the status panel takes a few seconds to
     // load (the `/api/setup/imunifyav/status` poll). Wait until we see
     // either the install or the purge button, then branch.
+    const installError = page.getByRole('alert')
+    const serviceStatus = page.getByText(/服務狀態/)
     const installBtn = page.getByRole('button', { name: '一鍵安裝' })
     const purgeBtn = page.getByRole('button', { name: /完整移除/ }).first()
     await expect(installBtn.or(purgeBtn)).toBeVisible({ timeout: 15_000 })
     if (await purgeBtn.isVisible().catch(() => false)) {
       await purgeBtn.click()
       await page.getByRole('button', { name: /確認完整移除/ }).click()
-      await expect(page.getByText('尚未安裝')).toBeVisible({ timeout: PURGE_TIMEOUT })
+      await waitForInstallOutcome(page.getByText('尚未安裝'), installError, PURGE_TIMEOUT)
     }
 
     // First install --------------------------------------------------------
     await expect(page.getByText('尚未安裝')).toBeVisible({ timeout: 10_000 })
     await page.getByRole('button', { name: '一鍵安裝' }).click()
 
-    await expect(page.getByText(/服務狀態/)).toBeVisible({ timeout: INSTALL_TIMEOUT })
+    await waitForInstallOutcome(serviceStatus, installError, INSTALL_TIMEOUT)
     await expect(page.getByText(/^8\.\d+\.\d+/)).toBeVisible({ timeout: 10_000 })
 
     // Purge ----------------------------------------------------------------
@@ -51,11 +54,11 @@ test.describe('ImunifyAV setup flow', () => {
     // UI has a two-step confirm: first click turns button into 「確認完整移除?」
     await page.getByRole('button', { name: /確認完整移除/ }).click()
 
-    await expect(page.getByText('尚未安裝')).toBeVisible({ timeout: PURGE_TIMEOUT })
+    await waitForInstallOutcome(page.getByText('尚未安裝'), installError, PURGE_TIMEOUT)
 
     // Second install (idempotency) ----------------------------------------
     await page.getByRole('button', { name: '一鍵安裝' }).click()
-    await expect(page.getByText(/服務狀態/)).toBeVisible({ timeout: INSTALL_TIMEOUT })
+    await waitForInstallOutcome(serviceStatus, installError, INSTALL_TIMEOUT)
     await expect(page.getByText(/^8\.\d+\.\d+/)).toBeVisible({ timeout: 10_000 })
   })
 })

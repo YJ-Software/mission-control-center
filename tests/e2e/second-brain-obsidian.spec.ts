@@ -1,4 +1,5 @@
 import { test, expect } from './fixtures/login'
+import { waitForInstallOutcome } from './utils/install-outcome'
 
 /**
  * Install + verify for the /second-brain Obsidian installer (headless Obsidian
@@ -17,7 +18,6 @@ import { test, expect } from './fixtures/login'
 const INSTALL_TIMEOUT = 18 * 60 * 1000
 
 const installBtnName = '開始安裝'
-const installDone = '安裝完成！'
 // Present on the installed dashboard (overview sub-tab); used to verify success.
 const uninstallBtnName = '解除安裝全部'
 // Once installed, the dashboard defaults to the 關於 (about) sub-tab; the
@@ -34,6 +34,8 @@ test.describe('Second Brain — Obsidian setup', () => {
     // A full Obsidian + CouchDB install blows past the 10-min global timeout.
     test.setTimeout(25 * 60 * 1000)
 
+    const installDone = page.getByText('安裝完成！', { exact: true })
+    const installError = page.getByText(/^ERROR: /)
     const installBtn = page.getByRole('button', { name: installBtnName })
     const uninstallBtn = page.getByRole('button', { name: uninstallBtnName })
     const obsidianTab = page.getByRole('tab', { name: 'Obsidian' })
@@ -64,7 +66,7 @@ test.describe('Second Brain — Obsidian setup', () => {
     if (await installBtn.isVisible().catch(() => false)) {
       // Obsidian + CouchDB are pre-checked on a clean box.
       await installBtn.click(FORCE)
-      await expect(page.getByText(installDone)).toBeVisible({ timeout: INSTALL_TIMEOUT })
+      await waitForInstallOutcome(installDone, installError, INSTALL_TIMEOUT)
     }
 
     // Verify installed: the dashboard defaults to the 關於 sub-tab; the uninstall

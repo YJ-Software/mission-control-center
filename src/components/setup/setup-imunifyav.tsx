@@ -219,7 +219,7 @@ export function SetupImunifyAV() {
         </div>
 
         {message && (
-          <div className={`flex items-center gap-2 text-sm px-4 py-2.5 rounded-lg border mt-4 ${
+          <div role={message.type === 'error' ? 'alert' : undefined} className={`flex items-center gap-2 text-sm px-4 py-2.5 rounded-lg border mt-4 ${
             message.type === 'success'
               ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
               : 'bg-red-500/10 border-red-500/30 text-red-400'
