@@ -1,7 +1,7 @@
 {
   "latest": {
-    "version": "0.5.5",
-    "mccVersion": "0.5.5",
+    "version": "0.5.6",
+    "mccVersion": "0.5.6",
     "openclawVersion": "2026.11.13",
     "validated": {
       "openclaw": [
@@ -22,19 +22,44 @@
         "v2026.9.24"
       ]
     },
-    "releaseDate": "2026-12-01T10:20:45.542Z",
-    "notes": "- 支援 Ubuntu 26.04：CouchDB 原生 APT 安裝依系統代號選套件來源（26.04 用 resolute、24.04 用 noble）\n- 升級／回滾切換 current 連結改為原子替換，不會出現連結短暫消失（26.04 的 Rust 版 ln 不保證原子）\n- CouchDB 原生 APT 安裝預先填好設定（單機模式、管理員密碼），密碼不再出現在指令列；安裝失敗會如實回報原因，不再誤報「安裝完成」\n- Docker 版 CouchDB 的管理員密碼改用 env 檔傳入，不再出現在指令列\n- validated 新增 OpenClaw 2026.11.13（Ubuntu 24.04 與 26.04 實機 E2E 全綠）",
+    "releaseDate": "2026-12-01T16:51:15.925Z",
+    "notes": "- 套件管理員被系統自動更新（unattended-upgrades）佔用時，安裝流程會顯示由誰佔用並等待（最多 15 分鐘），逾時明確報錯；先前會立刻失敗\n- 有其他程式持有 dpkg 鎖時不再自動執行 dpkg 修復\n- 涵蓋所有會執行 apt 的安裝：Chrome、Obsidian、VNC、CouchDB、ImunifyAV、mem0、Ollama、系統更新\n- 升級檢查正確處理預發行版（例如 0.5.6-rc.2 會看到 0.5.6 可升級）",
     "artifacts": [
       {
         "platform": "linux",
         "arch": "x64",
-        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.5/mission-control-v0.5.5-linux-x64.tar.gz",
-        "sha256": "45c1aa0a7e21d0837a465b8576a66ba79cf6d7903aecc7675f87ad2cec91d74e",
-        "size": 26930369
+        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.6/mission-control-v0.5.6-linux-x64.tar.gz",
+        "sha256": "9f54fd0569979eb303307dcb44088bb15b4cbd2204c550c90d674bf5b07c87fe",
+        "size": 27045463
       }
     ]
   },
   "history": [
+    {
+      "version": "0.5.5",
+      "mccVersion": "0.5.5",
+      "openclawVersion": "2026.11.13",
+      "validated": {
+        "openclaw": [
+          "2026.9.9",
+          "2026.10.2",
+          "2026.10.3",
+          "2026.10.5",
+          "2026.10.7",
+          "2026.10.8",
+          "2026.11.2",
+          "2026.11.6",
+          "2026.11.10",
+          "2026.11.11",
+          "2026.11.13"
+        ],
+        "hermes": [
+          "0.21.5",
+          "v2026.9.24"
+        ]
+      },
+      "releaseDate": "2026-12-01T10:20:45.542Z"
+    },
     {
       "version": "0.5.4",
       "mccVersion": "0.5.4",
@@ -209,19 +234,6 @@
         ]
       },
       "releaseDate": "2026-10-21T09:27:05.611Z"
-    },
-    {
-      "version": "0.4.4",
-      "mccVersion": "0.4.4",
-      "openclawVersion": "2026.10.3",
-      "validated": {
-        "openclaw": [
-          "2026.9.9",
-          "2026.10.2",
-          "2026.10.3"
-        ]
-      },
-      "releaseDate": "2026-10-13T18:28:19.536Z"
     }
   ]
 }
