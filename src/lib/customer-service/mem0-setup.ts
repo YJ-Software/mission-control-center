@@ -24,6 +24,7 @@ import { readAuthStoreDb, findProviderKey, type ProfilesFile } from '@/lib/openc
 import { getServerEnv } from '@/lib/server-env'
 import { withLongRun } from '@/lib/long-running'
 import { runDpkgRepair, runNonInteractive, sudoNonInteractiveArgs } from '@/lib/system-update/dpkg-repair'
+import { withPackageLock } from '@/lib/system-update/package-lock'
 
 const execFileAsync = promisify(execFile)
 const OPENCLAW_CONFIG = join(homedir(), '.openclaw', 'openclaw.json')
@@ -198,12 +199,13 @@ async function runInstallSteps(progress: ProgressCallback): Promise<void> {
   if (!initial.find((c) => c.id === 'docker')!.ready) {
     progress({ stage: 'install', step: 'docker', message: 'installing docker via apt…' })
     // 上次 apt 被中斷會留下 dpkg interrupted；先自癒，失敗只記 log、不阻擋
-    const repair = await runDpkgRepair()
+    const reportWait = (message: string) => progress({ stage: 'log', step: 'docker', message })
+    const repair = await runDpkgRepair(undefined, reportWait)
     if (!repair.ok) progress({ stage: 'log', message: `dpkg --configure -a failed (continuing): ${repair.output.slice(-500)}` })
     try {
-      // 逾時本身就會從中途殺掉 apt（留下 dpkg interrupted）；120 秒在慢鏡像上不夠，放寬到 10 分鐘。
-      // 非互動：sudo env DEBIAN_FRONTEND=noninteractive、-y、conffile 一律保留舊檔、stdin 關閉（任何提問立即失敗而不是卡住）
-      const apt = await runNonInteractive('sudo', sudoNonInteractiveArgs(['apt-get', 'install', 'docker.io']), 600000)
+      const apt = await withPackageLock(seconds =>
+        runNonInteractive('sudo', sudoNonInteractiveArgs(['apt-get', 'install', 'docker.io'], seconds), 600_000 + seconds * 1000),
+      reportWait)
       if (apt.code !== 0) throw Object.assign(new Error(`apt-get exit ${apt.code}`), { stderr: apt.stderr.slice(-2000) })
       const um = await runNonInteractive('sudo', ['-n', 'usermod', '-aG', 'docker', process.env.USER ?? 'openclaw'], 30000)
       if (um.code !== 0) throw Object.assign(new Error(`usermod exit ${um.code}`), { stderr: um.stderr.slice(-2000) })

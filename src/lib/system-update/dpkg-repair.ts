@@ -2,8 +2,7 @@
  *
  * MCC 重啟（或主機重開、OOM）會把跑到一半的 apt/dpkg 一起殺掉，留下
  * 「dpkg was interrupted, you must manually run 'sudo dpkg --configure -a'」：之後每一次 apt 都會失敗。
- * `dpkg --configure -a` 是冪等的（沒事時一秒內結束），所以每條會跑 apt 的路徑在 apt 之前都先跑一次；
- * 它失敗只記 log、不阻擋後面的 apt（後面的 apt 會給出真正的錯誤）。
+ * `dpkg --configure -a` 是冪等的。自動修復只在沒有鎖持有者時執行，失敗會記錄並交由後續 apt 回報。
  *
  * 偵測三個來源（見 checkDpkgHealth）：
  * - `/var/lib/dpkg/updates/` 有沒有待處理的 journal（dpkg 被中斷時留下的；非 root 可讀）。
@@ -14,6 +13,7 @@
 import { spawn } from 'node:child_process'
 import { readdirSync } from 'node:fs'
 import { getServerEnv } from '@/lib/server-env'
+import { aptLockOption, skipBusyDpkgRepair } from './package-lock'
 
 /** sudo 會清掉環境變數，所以要用 `sudo env KEY=val` 明確帶進去，否則 maintainer script 可能停在互動提問 */
 const NONINTERACTIVE_ENV = [
@@ -41,22 +41,13 @@ export const DPKG_REPAIR_SUDO_ARGS: readonly string[] = [
 ]
 
 /** `sudo -n env <非互動> <program> <args>` 的 sudo 參數；program 是 apt/apt-get 時一併補上 -y 與 conffile 選項 */
-export function sudoNonInteractiveArgs(programArgs: readonly string[]): string[] {
-  return ['-n', 'env', ...NONINTERACTIVE_ENV, ...withAptNonInteractive(programArgs[0] ?? '', programArgs.slice(1), true)]
+export function sudoNonInteractiveArgs(programArgs: readonly string[], lockSeconds?: number): string[] {
+  const [program, ...args] = programArgs
+  const locale = lockSeconds === undefined ? [] : ['LC_ALL=C']
+  return ['-n', 'env', ...NONINTERACTIVE_ENV, ...locale, program, ...withAptNonInteractive(program, args, lockSeconds)]
 }
 
 export const DPKG_REPAIR_LABEL = '修復上次中斷的套件安裝（dpkg --configure -a）'
-
-/** job runner 的 shell phase 用：失敗只印一行，exit 0 讓後面的 apt 照跑 */
-export function dpkgRepairShell(): string {
-  return `sudo ${DPKG_REPAIR_SUDO_ARGS.join(' ')} 2>&1 ` +
-    `|| echo "[dpkg-repair] dpkg --configure -a 失敗（exit $?），繼續執行後續步驟"`
-}
-
-/** job runner 的「一鍵修復」用：失敗就是失敗（這一步本身就是工作內容） */
-export function dpkgRepairStrictShell(): string {
-  return `sudo ${DPKG_REPAIR_SUDO_ARGS.join(' ')} 2>&1`
-}
 
 const APT_PROGRAMS = new Set(['apt', 'apt-get', 'dpkg', 'aptitude'])
 const APT_FRONTENDS = new Set(['apt', 'apt-get', 'aptitude'])
@@ -83,24 +74,23 @@ export function isAptCommand(cmd: string, args: readonly string[]): boolean {
  * 回傳補齊非互動參數後的 args（不改原陣列）：
  * - apt/apt-get/aptitude：程式名後面補 `-y` 與 `-o Dpkg::Options::=--force-confdef/--force-confold`
  * - dpkg 的 --configure / -i / --install：補 `--force-confdef --force-confold`（-r/--remove 不會問 conffile，不動）
- * 已經有的不重複加。cmdIsProgram：args[0] 之外的 cmd 本身就是程式（給 sudoNonInteractiveArgs 用）。
+ * 已經有的不重複加。
  */
-export function withAptNonInteractive(cmd: string, args: readonly string[], cmdIsProgram = false): string[] {
-  const at = cmdIsProgram ? (APT_PROGRAMS.has(cmd) ? -1 : null) : aptProgramIndex(cmd, args)
-  const out = cmdIsProgram ? [cmd, ...args] : [...args]
-  if (at === null) return out
-  const progPos = cmdIsProgram ? 0 : at // 在 out 裡的位置（-1 代表 cmd 本身）
-  const program = progPos === -1 ? cmd : out[progPos]
-  const rest = out.slice(progPos + 1)
+export function withAptNonInteractive(cmd: string, args: readonly string[], lockSeconds?: number): string[] {
+  const at = aptProgramIndex(cmd, args)
+  if (at === null) return [...args]
+  const program = at === -1 ? cmd : args[at]
+  const rest = args.slice(at + 1)
   const add: string[] = []
   if (APT_FRONTENDS.has(program)) {
     if (!rest.includes('-y') && !rest.includes('--yes') && !rest.includes('--assume-yes')) add.push('-y')
     if (!rest.some((a) => a.includes('--force-confold'))) add.push(...APT_CONFFILE_OPTS)
+    if (lockSeconds !== undefined && program !== 'aptitude') add.push('-o', aptLockOption(lockSeconds))
   } else if (program === 'dpkg') {
     const configures = rest.some((a) => a === '--configure' || a === '-i' || a === '--install')
     if (configures && !rest.includes('--force-confold')) add.push(...DPKG_CONFFILE_FLAGS)
   }
-  return [...out.slice(0, progPos + 1), ...add, ...rest]
+  return [...args.slice(0, at + 1), ...add, ...rest]
 }
 
 /** 自己判斷是不是 dpkg --configure -a（中間可夾 --force-* 旗標），避免已經有一步時又重複加一次 */
@@ -121,7 +111,13 @@ const MAX_OUTPUT = 1024 * 1024
  * 跑一個不可互動的指令並收集輸出；絕不丟錯。stdin 一律 'ignore'：execFile 留著一條開著但沒資料的 pipe，
  * 任何提問都會讓子行程永遠卡住（直到逾時被殺，等於自己製造一次 dpkg 中斷）。spawn 失敗（ENOENT）回 127。
  */
-export function runNonInteractive(cmd: string, args: readonly string[], timeoutMs: number): Promise<ExecResult> {
+export function runNonInteractive(
+  cmd: string,
+  args: readonly string[],
+  timeoutMs?: number,
+  log?: (stream: 'stdout' | 'stderr', text: string) => void,
+  setPid?: (pid: number | null) => void,
+): Promise<ExecResult> {
   return new Promise((resolve) => {
     let stdout = ''
     let stderr = ''
@@ -134,17 +130,33 @@ export function runNonInteractive(cmd: string, args: readonly string[], timeoutM
       resolve({ code: 127, stdout: '', stderr: e instanceof Error ? e.message : String(e) })
       return
     }
+    setPid?.(child.pid ?? null)
     let timedOut = false
-    const timer = setTimeout(() => {
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
       timedOut = true
       stderr += `\n[timeout after ${Math.round(timeoutMs / 1000)}s]`
       child.kill('SIGTERM')
     }, timeoutMs)
     // 逾時被殺時以 exit 為準：孫行程可能還握著 stdout，等 close 會一直等下去
-    child.on('exit', (code, signal) => { if (timedOut) done({ code: code ?? (signal ? 128 : 1), stdout, stderr }) })
-    child.stdout?.on('data', (d: Buffer) => { if (stdout.length < MAX_OUTPUT) stdout += d.toString() })
-    child.stderr?.on('data', (d: Buffer) => { if (stderr.length < MAX_OUTPUT) stderr += d.toString() })
-    child.on('error', (e) => done({ code: 127, stdout, stderr: stderr || e.message }))
+    child.on('exit', (code, signal) => {
+      setPid?.(null)
+      if (timedOut) done({ code: code ?? (signal ? 128 : 1), stdout, stderr })
+    })
+    child.stdout?.on('data', (d: Buffer) => {
+      const text = d.toString()
+      if (stdout.length < MAX_OUTPUT) stdout += text
+      log?.('stdout', text)
+    })
+    child.stderr?.on('data', (d: Buffer) => {
+      const text = d.toString()
+      if (stderr.length < MAX_OUTPUT) stderr += text
+      log?.('stderr', text)
+    })
+    child.on('error', (e) => {
+      setPid?.(null)
+      log?.('stderr', e.message)
+      done({ code: 127, stdout, stderr: stderr || e.message })
+    })
     child.on('close', (code, signal) => done({ code: code ?? (signal ? 128 : 1), stdout, stderr }))
   })
 }
@@ -152,7 +164,11 @@ export function runNonInteractive(cmd: string, args: readonly string[], timeoutM
 const defaultExec: ExecFn = runNonInteractive
 
 /** 跑一次 `sudo -n dpkg --configure -a`；絕不丟錯。逾時 30 分鐘（maintainer script 可能很久）。 */
-export async function runDpkgRepair(exec: ExecFn = defaultExec): Promise<{ ok: boolean; output: string }> {
+export async function runDpkgRepair(
+  exec: ExecFn = defaultExec,
+  onSkip: (message: string) => void = () => {},
+): Promise<{ ok: boolean; output: string }> {
+  if (skipBusyDpkgRepair(onSkip)) return { ok: true, output: '' }
   try {
     const r = await exec('sudo', DPKG_REPAIR_SUDO_ARGS, 30 * 60_000)
     const output = `${r.stdout}${r.stderr ? `\n${r.stderr}` : ''}`.trim()

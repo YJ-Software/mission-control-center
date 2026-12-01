@@ -253,12 +253,14 @@ describe('SSE 安裝串流', () => {
     expect(cmds[1]).toMatchObject({ cmd: 'sudo', args: ['-n', 'dpkg', '--force-confdef', '--force-confold', '--configure', '-a'], optional: true })
   })
 
-  it('沒有 apt 就不插；已經有修復步驟也不重複插；force 時插在最前面', () => {
+  it('沒有 apt 就不插；第三方套件腳本前插入一次修復', () => {
     const plain = [{ label: 'npm', cmd: 'npm', args: ['install', '-g', 'x'] }]
     expect(withAptSelfHeal(plain)).toBe(plain)
-    const forced = withAptSelfHeal(plain, true)
-    expect(forced[0].args).toEqual(['-n', 'dpkg', '--force-confdef', '--force-confold', '--configure', '-a'])
-    expect(withAptSelfHeal(forced, true)).toBe(forced)
+    const vendor = { label: 'installer', cmd: 'bash', args: ['install.sh'], aptScript: true }
+    const commands = withAptSelfHeal([...plain, vendor])
+    expect(commands[1].args).toEqual(['-n', 'dpkg', '--force-confdef', '--force-confold', '--configure', '-a'])
+    expect(commands[2]).toBe(vendor)
+    expect(withAptSelfHeal(commands)).toBe(commands)
   })
 })
 

@@ -224,10 +224,10 @@ describe('長時間安裝作業進行中拒絕 MCC 自己的重啟', () => {
     expect(m.startJob).not.toHaveBeenCalled()
   })
 
-  it('dpkg-repair 動作開 dpkg-repair job，失敗就是失敗（不帶 || echo）', async () => {
+  it('dpkg-repair 動作開具備鎖等待的修復 job', async () => {
     await action(post('/api/action', { action: 'dpkg-repair' }))
     const spec = m.startJob.mock.calls[0][0]
     expect(spec.kind).toBe('dpkg-repair')
-    expect(spec.phases[0].shell).toMatch(/^sudo -n env .*dpkg --force-confdef --force-confold --configure -a 2>&1$/)
+    expect(spec.phases[0]).toMatchObject({ name: 'dpkg --configure -a', inline: expect.any(Function) })
   })
 })

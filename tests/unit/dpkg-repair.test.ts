@@ -1,11 +1,10 @@
 import { describe, it, expect, vi } from 'vitest'
 import {
-  isAptCommand, isDpkgRepairCommand, dpkgRepairShell, dpkgRepairStrictShell, runDpkgRepair,
+  isAptCommand, isDpkgRepairCommand, runDpkgRepair,
   parseDpkgAudit, pendingDpkgJournals, checkDpkgHealth, DPKG_REPAIR_SUDO_ARGS, type ExecFn,
   withAptNonInteractive, sudoNonInteractiveArgs, runNonInteractive, APT_CONFFILE_OPTS, parseDpkgQueryStatus,
 } from '@/lib/system-update/dpkg-repair'
 import { runDpkgBootCheck, buildDpkgNotice, DPKG_INTERRUPTED_DEDUP_KEY, recheckDpkgAfterRepair } from '@/lib/system-update/dpkg-boot-check'
-import { buildSystemUpdatePhases } from '@/lib/system-update/apt'
 import { DPKG_INTERRUPTED_DEDUP_KEY as CLIENT_KEY } from '@/lib/long-run-client'
 
 // 本測試不在本機跑真的 dpkg / sudo：exec 與讀目錄全部注入。
@@ -25,7 +24,7 @@ describe('isAptCommand', () => {
     ['sudo', ['systemctl', 'restart', 'x']],
     ['sudo', ['docker', 'pull', 'couchdb']],
     ['npm', ['install', '-g', 'apt']],
-    ['bash', ['-c', 'yes | sudo apt-get install x']], // 包在 shell 字串裡的看不出來，呼叫端用 aptSelfHeal 指定
+    ['bash', ['-c', 'yes | sudo apt-get install x']], // 包在 shell 字串裡的看不出來，呼叫端用 aptScript 指定
     ['sudo', ['tee', '/etc/apt/sources.list.d/google-chrome.list']],
   ])('%s %j → false', (cmd, args) => {
     expect(isAptCommand(cmd, args)).toBe(false)
@@ -33,14 +32,6 @@ describe('isAptCommand', () => {
 })
 
 describe('修復指令', () => {
-  it('前置版本：sudo -n、非互動環境、失敗只印一行並 exit 0', () => {
-    const s = dpkgRepairShell()
-    expect(s).toMatch(/^sudo -n env DEBIAN_FRONTEND=noninteractive .*dpkg --force-confdef --force-confold --configure -a 2>&1 \|\| echo /)
-    expect(s).toContain('NEEDRESTART_MODE=a')
-  })
-  it('一鍵修復版本：失敗就是失敗', () => {
-    expect(dpkgRepairStrictShell()).not.toContain('||')
-  })
   it('isDpkgRepairCommand', () => {
     expect(isDpkgRepairCommand('sudo', ['dpkg', '--configure', '-a'])).toBe(true)
     expect(isDpkgRepairCommand('sudo', [...DPKG_REPAIR_SUDO_ARGS])).toBe(true)
@@ -65,7 +56,6 @@ describe('非互動參數（conffile 一律保留舊檔）', () => {
       'UCF_FORCE_CONFFOLD=1', 'APT_LISTCHANGES_FRONTEND=none',
       'dpkg', '--force-confdef', '--force-confold', '--configure', '-a',
     ])
-    expect(dpkgRepairStrictShell()).toContain('dpkg --force-confdef --force-confold --configure -a')
   })
 
   it('apt-get／apt：程式名後補 -y 與 -o Dpkg::Options::=--force-confdef/--force-confold', () => {
@@ -94,15 +84,6 @@ describe('非互動參數（conffile 一律保留舊檔）', () => {
       'UCF_FORCE_CONFFOLD=1', 'APT_LISTCHANGES_FRONTEND=none',
       'apt-get', '-y', ...APT_CONFFILE_OPTS, 'install', 'docker.io',
     ])
-  })
-
-  it('系統更新的 apt-get update／upgrade 都非互動並帶 conffile 選項', () => {
-    for (const p of buildSystemUpdatePhases().slice(1)) {
-      expect(p.shell).toContain('DEBIAN_FRONTEND=noninteractive')
-      expect(p.shell).toContain('--force-confold')
-      expect(p.shell).toContain('--force-confdef')
-      expect(p.shell).toMatch(/\s-y\b/)
-    }
   })
 
   it('runNonInteractive 的 stdin 是關的：會讀 stdin 的指令立刻讀到 EOF，不會卡住', async () => {

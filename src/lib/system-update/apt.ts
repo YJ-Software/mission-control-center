@@ -26,31 +26,39 @@ export function parseRebootPackages(raw: string): string[] {
     .filter((l) => l.length > 0)
 }
 
-import { dpkgRepairShell, DPKG_REPAIR_LABEL } from './dpkg-repair'
+import type { PhaseSpec } from '@/lib/jobs/runner'
+import { DPKG_REPAIR_ARGS, DPKG_REPAIR_LABEL, runNonInteractive, sudoNonInteractiveArgs } from './dpkg-repair'
+import { skipBusyDpkgRepair, withPackageLock } from './package-lock'
 
-export interface UpdatePhase {
-  name: string
-  shell: string
+function packagePhase(name: string, args: readonly string[], autoRepair = false): PhaseSpec {
+  return {
+    name,
+    async inline(log, { setPid }) {
+      const report = (message: string) => log('system', message)
+      const run = (seconds?: number) =>
+        runNonInteractive('sudo', sudoNonInteractiveArgs(args, seconds), undefined, log, setPid)
+
+      if (!autoRepair) return (await withPackageLock(run, report)).code
+      if (skipBusyDpkgRepair(report)) return 0
+      const result = await run()
+      if (result.code !== 0) {
+        log('stderr', `[dpkg-repair] dpkg --configure -a 失敗（exit ${result.code}），繼續執行後續步驟`)
+      }
+      return 0
+    },
+  }
 }
 
-/** The upgrade itself.
- *
- * `upgrade`, not `dist-upgrade`: it never removes a package. On a box running a
- * customer's gateway, not removing anything matters more than pulling in the
- * last few held-back packages.
- *
- * A job has no tty, so apt must not be able to ask anything: noninteractive
- * frontend plus --force-confold, or a package shipping a changed config file
- * stops the run and it hangs until the job times out. */
-export function buildSystemUpdatePhases(): UpdatePhase[] {
-  const nonInteractive =
-    'sudo DEBIAN_FRONTEND=noninteractive apt-get -y ' +
-    '-o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef'
+export function buildDpkgRepairPhase(): PhaseSpec {
+  return packagePhase('dpkg --configure -a', DPKG_REPAIR_ARGS)
+}
+
+/** Refresh package lists before upgrade, which preserves installed packages. */
+export function buildSystemUpdatePhases(): PhaseSpec[] {
   return [
-    // 上次 apt 被中斷（MCC 重啟、主機重開）會留下 dpkg interrupted，之後每次 apt 都失敗；先自癒，失敗只記 log
-    { name: DPKG_REPAIR_LABEL, shell: dpkgRepairShell() },
-    { name: 'apt-get update', shell: `${nonInteractive} update 2>&1` },
-    { name: 'apt-get upgrade', shell: `${nonInteractive} upgrade 2>&1` },
+    packagePhase(DPKG_REPAIR_LABEL, DPKG_REPAIR_ARGS, true),
+    packagePhase('apt-get update', ['apt-get', 'update']),
+    packagePhase('apt-get upgrade', ['apt-get', 'upgrade']),
   ]
 }
 

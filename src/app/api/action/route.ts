@@ -381,7 +381,8 @@ const actions: Record<string, ActionHandler> = {
   // 「一鍵修復」：上次 apt 被中斷（dpkg interrupted）時由通知或系統更新卡觸發。走 job runner 才有日誌；
   // dpkg-repair 在 LONG_RUNNING_JOB_KINDS 裡，執行期間同樣擋住重啟。
   'dpkg-repair': async ({ triggeredBy }) => {
-    const { dpkgRepairStrictShell, DPKG_REPAIR_LABEL } = await import('@/lib/system-update/dpkg-repair')
+    const { DPKG_REPAIR_LABEL } = await import('@/lib/system-update/dpkg-repair')
+    const { buildDpkgRepairPhase } = await import('@/lib/system-update/apt')
     const { invalidateAptCheck } = await import('@/lib/system-update/check')
     // 另一個 apt/dpkg（或另一次修復）正在跑時，第二個 dpkg 只會撞鎖失敗，留下一筆令人困惑的失敗 job
     const running = listLongRuns()
@@ -393,7 +394,7 @@ const actions: Record<string, ActionHandler> = {
       kind: 'dpkg-repair',
       label: DPKG_REPAIR_LABEL,
       triggeredBy,
-      phases: [{ name: 'dpkg --configure -a', shell: dpkgRepairStrictShell() }],
+      phases: [buildDpkgRepairPhase()],
       // 修好就清掉通知；沒修好就重新通知（按鈕回來）
       onSettled: () => {
         invalidateAptCheck()

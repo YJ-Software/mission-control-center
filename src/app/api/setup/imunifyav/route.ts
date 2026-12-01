@@ -89,12 +89,10 @@ export async function POST(req: Request) {
     const stream = createSSEStream(
       [
         { label: 'Downloading imav-deploy.sh', cmd: 'curl', args: ['-fsSL', '-o', deployScript, DEPLOY_SCRIPT_URL] },
-        { label: 'Running installer', cmd: 'bash', args: ['-c', `yes | sudo env ${NONINT} bash ${deployScript}`] },
+        { label: 'Running installer', cmd: 'bash', aptScript: true, args: ['-c', `yes | sudo -n env ${NONINT} LC_ALL=C APT_CONFIG="$APT_CONFIG" bash ${deployScript}`] },
       ],
       {
         name: 'ImunifyAV 安裝',
-        // 安裝腳本內部以 sudo 跑 apt，指令本身看不出來，要明確要求前置 dpkg --configure -a
-        aptSelfHeal: true,
         async onBefore(enqueue) {
           // Create integration.conf dir
           try {
@@ -143,12 +141,11 @@ export async function POST(req: Request) {
     const commands: SSECommand[] = [
       { label: 'Downloading imav-deploy.sh', cmd: 'curl', args: ['-fsSL', '-o', deployScript, DEPLOY_SCRIPT_URL] },
       // Use `yes | ...` to auto-answer interactive prompts (e.g. autoremove confirmation)
-      { label: `Running ${action}`, cmd: 'bash', args: ['-c', `yes | sudo env ${NONINT} bash ${deployScript} ${flag}`] },
+      { label: `Running ${action}`, cmd: 'bash', aptScript: true, args: ['-c', `yes | sudo -n env ${NONINT} LC_ALL=C APT_CONFIG="$APT_CONFIG" bash ${deployScript} ${flag}`] },
     ]
 
     const stream = createSSEStream(commands, {
       name: action === 'purge' ? 'ImunifyAV 完整移除' : 'ImunifyAV 移除',
-      aptSelfHeal: true,
       async onAfter() {
         try { fs.unlinkSync(deployScript) } catch { /* ignore */ }
       },

@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline'
 import { registerLongRun, unregisterLongRun, updateLongRun } from '@/lib/long-running'
 import { DPKG_REPAIR_ARGS, DPKG_REPAIR_LABEL, isAptCommand, isDpkgRepairCommand, withAptNonInteractive } from '@/lib/system-update/dpkg-repair'
 import { invalidateAptCheck } from '@/lib/system-update/check'
+import { skipBusyDpkgRepair, withAptTimeoutConfig, withPackageLock } from '@/lib/system-update/package-lock'
 
 export interface InstallEvent {
   type: 'log' | 'progress' | 'done' | 'error'
@@ -21,20 +22,18 @@ export interface SSECommand {
   optional?: boolean
   env?: Record<string, string>
   input?: string
+  /** A vendor script that invokes package tools internally. */
+  aptScript?: boolean
 }
 
 /**
  * 上次 apt 被中斷（MCC 重啟、主機重開）會留下 dpkg interrupted，之後每次 apt 都失敗。
  * 在第一個會動 dpkg 的步驟前插入一次 `dpkg --configure -a`（optional：失敗只記 log、不阻擋）。
- * force：指令本身看不出會跑 apt（例如 `sudo bash 安裝腳本.sh`）時由呼叫端指定。
  */
-export function withAptSelfHeal(commands: SSECommand[], force = false): SSECommand[] {
+export function withAptSelfHeal(commands: SSECommand[]): SSECommand[] {
   if (commands.some((c) => isDpkgRepairCommand(c.cmd, c.args))) return commands
-  let at = commands.findIndex((c) => isAptCommand(c.cmd, c.args))
-  if (at < 0) {
-    if (!force) return commands
-    at = 0
-  }
+  const at = commands.findIndex(c => c.aptScript || isAptCommand(c.cmd, c.args))
+  if (at < 0) return commands
   const repair: SSECommand = { label: DPKG_REPAIR_LABEL, cmd: 'sudo', args: ['-n', ...DPKG_REPAIR_ARGS], optional: true }
   return [...commands.slice(0, at), repair, ...commands.slice(at)]
 }
@@ -53,12 +52,13 @@ const NON_INTERACTIVE_ENV_PAIRS = [
  * 實際 spawn 的參數：apt/dpkg 補上 -y 與 conffile 旗標；sudo 時把非互動環境變數用 `env` 帶過去。
  * sudo 自己的旗標（例如 -n）要留在 env 之前，否則會被當成 env 的參數。
  */
-export function buildSpawnArgs(cmd: string, rawArgs: readonly string[]): string[] {
-  const args = withAptNonInteractive(cmd, rawArgs)
+export function buildSpawnArgs(cmd: string, rawArgs: readonly string[], lockSeconds?: number): string[] {
+  const args = withAptNonInteractive(cmd, rawArgs, lockSeconds)
   if (cmd !== 'sudo') return args
   let i = 0
   while (i < args.length && args[i].startsWith('-')) i++
-  return [...args.slice(0, i), 'env', ...NON_INTERACTIVE_ENV_PAIRS, ...args.slice(i)]
+  const locale = lockSeconds === undefined ? [] : ['LC_ALL=C']
+  return [...args.slice(0, i), 'env', ...NON_INTERACTIVE_ENV_PAIRS, ...locale, ...args.slice(i)]
 }
 
 export function createSSEStream(
@@ -72,12 +72,9 @@ export function createSSEStream(
     skipAptSelfHeal?: boolean
     /** 登記為長時間作業時的名稱（重啟被 409 時顯示給操作者）；未給就用第一步的 label */
     name?: string
-    /** 指令裡看不出 apt、但實際會跑 apt 的流程（例如第三方安裝腳本）設 true */
-    aptSelfHeal?: boolean
   },
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
-  const commands = opts?.skipAptSelfHeal ? inputCommands : withAptSelfHeal(inputCommands, opts?.aptSelfHeal)
   const runName = opts?.name ?? inputCommands[0]?.label ?? 'setup'
 
   return new ReadableStream({
@@ -96,18 +93,22 @@ export function createSSEStream(
         longRunId = registerLongRun(runName)
         const runId = longRunId
         if (opts?.onBefore) await opts.onBefore(enqueue)
+        const commands = opts?.skipAptSelfHeal ? inputCommands : withAptSelfHeal(inputCommands)
 
         for (let i = 0; i < commands.length; i++) {
-          const { label, cmd, args: rawArgs, optional, env, input } = commands[i]
+          const { label, cmd, args: rawArgs, optional, env, input, aptScript } = commands[i]
           enqueue({ type: 'progress', data: `[${i + 1}/${commands.length}] ${label}` })
           updateLongRun(runId, { step: label })
 
-          const args = buildSpawnArgs(cmd, rawArgs)
-          ranApt ||= Boolean(opts?.aptSelfHeal) || isAptCommand(cmd, rawArgs)
+          const usesPackageTools = aptScript || isAptCommand(cmd, rawArgs)
+          ranApt ||= Boolean(usesPackageTools)
+          const reportWait = (data: string) => enqueue({ type: 'progress', data })
+          const autoRepair = optional && isDpkgRepairCommand(cmd, rawArgs)
+          if (autoRepair && skipBusyDpkgRepair(data => enqueue({ type: 'log', data }))) continue
 
-          try {
-            await new Promise<void>((resolve, reject) => {
-              const proc = spawn(cmd, args, {
+          const run = (lockSeconds?: number, aptConfig?: string) =>
+            new Promise<{ code: number; stderr: string; status: string }>((resolve, reject) => {
+              const proc = spawn(cmd, buildSpawnArgs(cmd, rawArgs, lockSeconds), {
                 stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
                 env: {
                   ...process.env,
@@ -117,6 +118,8 @@ export function createSSEStream(
                   UCF_FORCE_CONFFOLD: '1',
                   APT_LISTCHANGES_FRONTEND: 'none',
                   ...env,
+                  ...(lockSeconds !== undefined ? { LC_ALL: 'C' } : {}),
+                  ...(aptConfig ? { APT_CONFIG: aptConfig } : {}),
                 },
               })
               updateLongRun(runId, { pid: proc.pid ?? null })
@@ -140,12 +143,8 @@ export function createSSEStream(
               }
               proc.on('close', (code, signal) => {
                 updateLongRun(runId, { pid: null })
-                if (code === 0) resolve()
-                else {
-                  const reason = stderr.length ? `\n${stderr.join('\n')}` : ''
-                  const status = signal ? `signal ${signal}` : `exit code ${code}`
-                  reject(new Error(`${label} failed with ${status}${reason}`))
-                }
+                const status = signal ? `signal ${signal}` : `exit code ${code}`
+                resolve({ code: code ?? 1, stderr: stderr.join('\n'), status })
               })
               proc.on('error', reject)
               if (input !== undefined) {
@@ -156,6 +155,18 @@ export function createSSEStream(
                 proc.stdin?.end(input)
               }
             })
+
+          try {
+            // Vendor scripts retry internally. Cap each nested APT wait.
+            const result = aptScript
+              ? await withPackageLock(seconds => withAptTimeoutConfig(Math.min(seconds, 60), config => run(seconds, config)), reportWait, false)
+              : usesPackageTools && !autoRepair
+                ? await withPackageLock(run, reportWait)
+                : await run()
+            if (result.code !== 0) {
+              const reason = result.stderr ? `\n${result.stderr}` : ''
+              throw new Error(`${label} failed with ${result.status}${reason}`)
+            }
           } catch (err) {
             if (optional) {
               enqueue({ type: 'log', data: `↑ Optional step failed: ${err instanceof Error ? err.message : String(err)}` })

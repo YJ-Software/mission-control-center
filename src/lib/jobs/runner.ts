@@ -50,6 +50,8 @@ export function jobShellPath(): string {
 }
 
 export interface PhaseContext {
+  /** Track a child while a long-running inline phase owns it. */
+  setPid?: (pid: number | null) => void
   /** mutate the job's expectedVersion (used by upgrade flows to record the target after extraction) */
   setExpectedVersion: (v: string) => void
   /** publish a key/value pair to the job meta (e.g. device-code URL + user code) */
@@ -216,6 +218,7 @@ export function startJob(spec: JobSpec): JobMeta {
           code = await phaseSpec.inline(
             (stream, text) => logTo(id, i, stream, text),
             {
+              setPid: (pid) => { if (longRunId !== null) updateLongRun(longRunId, { pid }) },
               setExpectedVersion: (v) => {
                 meta.expectedVersion = v
                 emitMeta(meta)
