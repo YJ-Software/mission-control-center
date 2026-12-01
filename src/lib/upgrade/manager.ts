@@ -15,7 +15,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
@@ -178,6 +178,19 @@ export interface ApplyUpgradeResult {
   prevTarget: string | null
 }
 
+function replaceSymlink(target: string, link: string): void {
+  // Each swap owns its staging link. A previous process's crash or a parallel
+  // invocation cannot reuse its name. Both links are on the same filesystem.
+  const tempLink = `${link}.tmp-${crypto.randomUUID()}`
+  symlinkSync(target, tempLink)
+  try {
+    renameSync(tempLink, link)
+  } catch (err) {
+    rmSync(tempLink, { force: true })
+    throw err
+  }
+}
+
 export async function applyUpgrade(opts: ApplyUpgradeOptions): Promise<ApplyUpgradeResult> {
   const info = getInstallInfo()
   if (info.mode !== 'release') {
@@ -221,17 +234,15 @@ export async function applyUpgrade(opts: ApplyUpgradeOptions): Promise<ApplyUpgr
   const dataDir = path.join(info.state, 'data')
   mkdirSync(dataDir, { recursive: true })
 
-  const envLink = path.join(newDir, '.env.local')
-  if (existsSync(envLink)) unlinkSync(envLink)
-  symlinkSync(envFile, envLink)
+  replaceSymlink(envFile, path.join(newDir, '.env.local'))
 
   const dataLink = path.join(newDir, 'data')
-  if (existsSync(dataLink)) rmSync(dataLink, { recursive: true, force: true })
-  symlinkSync(dataDir, dataLink)
+  if (lstatSync(dataLink, { throwIfNoEntry: false })?.isDirectory()) {
+    rmSync(dataLink, { recursive: true, force: true })
+  }
+  replaceSymlink(dataDir, dataLink)
 
-  // 5. Atomic-ish swap of `current`. Node's fs.symlink cannot replace an
-  //    existing link directly; we use `ln -sfn` which *does* swap atomically
-  //    on Linux (via renameat).
+  // 5. Record the previous target and atomically replace `current`.
   const currentLink = path.join(info.prefix, 'current')
   let prevTarget: string | null = null
   try {
@@ -239,7 +250,7 @@ export async function applyUpgrade(opts: ApplyUpgradeOptions): Promise<ApplyUpgr
   } catch {
     prevTarget = null
   }
-  await execFileP('ln', ['-sfn', newDir, currentLink])
+  replaceSymlink(newDir, currentLink)
 
   return { version, versionDir: newDir, prevTarget }
 }
@@ -279,7 +290,7 @@ export async function rollbackUpgrade(prevTarget: string, service: string, opts:
   if (gate.blocked) throw new LongRunBusyError(gate.blocked)
   const info = getInstallInfo()
   const currentLink = path.join(info.prefix, 'current')
-  await execFileP('ln', ['-sfn', prevTarget, currentLink])
+  replaceSymlink(prevTarget, currentLink)
   scheduleServiceRestart(service)
 }
 

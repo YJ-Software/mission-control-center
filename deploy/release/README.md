@@ -22,23 +22,25 @@ Pairs with `npm run build:release` which produces
 └── gateway-device-key.pem              # Ed25519 device identity
 ```
 
-`current` is a symlink, so an upgrade is a `ln -sfn` + `systemctl restart` —
-no file overwrites, no downtime beyond the restart. Rolling back is the same
-operation with a different target.
+An upgrade switches the `current` symlink with a same-directory rename and
+starts the service on the new target. Rolling back uses the same operation
+with the previous version as the target.
 
 ## First-time install
 
-`npm run build:release` produces three files in `dist/`:
+`npm run build:release` writes the tarball and its installer files to `dist/`.
 
 ```
 dist/
 ├── install.sh                                  # run this
 ├── upgrade.sh                                  # (reference; also shipped inside tarball)
-├── mission-control.service.tmpl                # (reference; used by install.sh)
+├── swap-symlink.sh                              # used by install.sh and upgrade.sh
+├── mission-control.service.tmpl                 # used by install.sh
+├── install-logrotate.sh and logrotate templates
 └── mission-control-v0.1.0-linux-x64.tar.gz
 ```
 
-On the customer box, drop all four files in the same directory and run:
+On the customer box, put the tarball and installer files in the same directory and run:
 
 ```bash
 bash install.sh mission-control-v0.1.0-linux-x64.tar.gz
@@ -73,8 +75,8 @@ Flow:
 
 1. Extract new version to `versions/vNEW/`.
 2. Symlink `.env.local`, `data/` (state-dir pointers identical to install).
-3. `ln -sfn` swap `current`.
-4. `systemctl --user restart mission-control`.
+3. Stop the service and atomically replace `current` with the new symlink.
+4. `systemctl --user start mission-control`.
 5. Poll `/api/health` until `{"version":"NEW"}` responds (default 60s timeout).
 6. On timeout → roll `current` back + restart.
 7. Prune — keep the 3 most recent versions in `versions/` (override with
@@ -90,7 +92,8 @@ instead of the shell, so the install/upgrade semantics stay in one place.
 ls ~/mission-control/versions/
 
 # Swap back to a previous version
-ln -sfn ~/mission-control/versions/v0.1.0 ~/mission-control/current
+bash ~/mission-control/current/install/swap-symlink.sh \
+     ~/mission-control/versions/v0.1.0 ~/mission-control/current
 systemctl --user restart mission-control
 ```
 

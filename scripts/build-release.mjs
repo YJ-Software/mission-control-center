@@ -279,7 +279,7 @@ async function main() {
   }
 
   // Bundled default templates: copy under `assets/` (not `data/`) so that
-  // install.sh / upgrade.sh's `ln -sf $STATE/data $VERSION_DIR/data` swap
+  // install.sh / upgrade.sh's link from the release tree to the state data dir
   // does not delete them. default-templates.ts checks `assets/` first then
   // falls back to `data/`, which keeps dev mode working from a source tree.
   const tmplSrc = join(ROOT, 'data', 'morning-report', 'default-templates')
@@ -301,6 +301,7 @@ async function main() {
     for (const f of [
       'install.sh',
       'upgrade.sh',
+      'swap-symlink.sh',
       'mission-control.service.tmpl',
       'install-logrotate.sh',
       'mission-control-logrotate.conf.tmpl',

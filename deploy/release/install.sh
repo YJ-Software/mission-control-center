@@ -30,6 +30,7 @@ INSTALL_PORT="${INSTALL_PORT:-3737}"
 # the old 30s ceiling. Override via env if needed.
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-120}"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
+TMPL_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 
 die() { echo "✗ $*" >&2; exit 1; }
 log() { echo "• $*"; }
@@ -121,13 +122,15 @@ fi
 # Symlinking .env.local lets the server's bootstrap check (existsSync) pass,
 # skipping its own .env.local generator — so the state .env.local is the
 # single source of truth across upgrades.
-ln -sf "$ENV_FILE" "$VERSION_DIR/.env.local"
+bash "$TMPL_DIR/swap-symlink.sh" "$ENV_FILE" "$VERSION_DIR/.env.local"
 # Data dir (morning-report output, backups, etc.) must survive upgrades.
-rm -rf "$VERSION_DIR/data" 2>/dev/null || true
-ln -sf "$STATE/data" "$VERSION_DIR/data"
+if [[ -d "$VERSION_DIR/data" && ! -L "$VERSION_DIR/data" ]]; then
+  rm -rf "$VERSION_DIR/data"
+fi
+bash "$TMPL_DIR/swap-symlink.sh" "$STATE/data" "$VERSION_DIR/data"
 
 # --- 4. current → new version (atomic swap) ---
-ln -sfn "$VERSION_DIR" "$PREFIX/current"
+bash "$TMPL_DIR/swap-symlink.sh" "$VERSION_DIR" "$PREFIX/current"
 log "current → versions/v$VERSION"
 
 # --- 5. Log file ---
@@ -141,7 +144,6 @@ chmod 640 "$LOG_FILE"
 
 # --- 6. systemd user unit ---
 mkdir -p "$SYSTEMD_DIR"
-TMPL_DIR="$(cd "$(dirname "$0")" && pwd)"
 sed -e "s|__NODE_BIN__|$NODE_BIN|g" \
     -e "s|__NODE_DIR__|$(dirname "$NODE_BIN")|g" \
     -e "s|__STATE__|$STATE|g" \

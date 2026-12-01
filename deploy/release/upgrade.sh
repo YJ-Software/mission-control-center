@@ -36,6 +36,7 @@ POLL_SECONDS="${POLL_SECONDS:-1}"
 SELF_CGROUP_FILE="${SELF_CGROUP_FILE:-/proc/self/cgroup}"
 # Empty (set but blank) means "not available" — tests use that; unset means look it up.
 SYSTEMD_RUN="${SYSTEMD_RUN-$(command -v systemd-run 2>/dev/null || true)}"
+SWAP_SYMLINK="$(cd "$(dirname "$0")" && pwd -P)/swap-symlink.sh"
 
 die() { echo "✗ $*" >&2; exit 1; }
 log() { echo "• $*"; }
@@ -310,10 +311,13 @@ prebuild in this release (bundled ABIs: ${HAVE_ABIS:-none}).
   fi
 fi
 
-# State-dir symlinks (matches install.sh).
-ln -sf "$STATE/.env.local" "$NEW_DIR/.env.local"
-rm -rf "$NEW_DIR/data" 2>/dev/null || true
-ln -sf "$STATE/data" "$NEW_DIR/data"
+# A resumed upgrade can already be using this tree. Keep its state symlinks
+# reachable while replacing them. Remove only a real bundled data directory.
+bash "$SWAP_SYMLINK" "$STATE/.env.local" "$NEW_DIR/.env.local"
+if [[ -d "$NEW_DIR/data" && ! -L "$NEW_DIR/data" ]]; then
+  rm -rf "$NEW_DIR/data"
+fi
+bash "$SWAP_SYMLINK" "$STATE/data" "$NEW_DIR/data"
 
 # Ensure state/logs exists — older installs may have relied on /var/log.
 mkdir -p "$STATE/logs"
@@ -364,9 +368,7 @@ wait_for_service_apt "$SERVICE_CG"
 systemctl --user stop "$SERVICE"
 drain_cgroup "$SERVICE_CG"
 
-# Atomic swap of `current` — `ln -sfn` replaces the link without a window
-# where `current` briefly doesn't exist.
-ln -sfn "$NEW_DIR" "$PREFIX/current"
+bash "$SWAP_SYMLINK" "$NEW_DIR" "$PREFIX/current"
 log "current → versions/v$VERSION"
 
 # Start and wait for health. (PORT/HEALTH_URL were resolved before the
@@ -392,7 +394,7 @@ if [[ -z "$HEALTHY" ]]; then
     ROLLBACK_CG="$(service_cgroup)"
     systemctl --user stop "$SERVICE"
     drain_cgroup "$ROLLBACK_CG"
-    ln -sfn "$PREV_LINK_TARGET" "$PREFIX/current"
+    bash "$SWAP_SYMLINK" "$PREV_LINK_TARGET" "$PREFIX/current"
     systemctl --user start "$SERVICE"
     echo "  rolled back to $(basename "$PREV_LINK_TARGET")" >&2
   fi

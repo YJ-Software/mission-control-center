@@ -1,6 +1,7 @@
 import { execFileSync } from 'child_process'
 import crypto from 'crypto'
 import { getObsidianConfig, setObsidianConfig } from './config'
+import { getCouchdbAptSuite } from './couchdb-apt-suite'
 import os from 'os'
 import path from 'path'
 import fs from 'fs'
@@ -620,8 +621,6 @@ export function installCouchDB(method: 'docker' | 'apt'): ReadableStream<Uint8Ar
   const couchdbUrl = getObsidianConfig('couchdb_url')
   const dataDir = resolveHome(getObsidianConfig('couchdb_data_dir'))
   const etcDir = `${dataDir}/../couchdb-etc`
-  const tmpDir = os.tmpdir()
-
   // Validate URL format to prevent injection
   try { new URL(couchdbUrl) } catch { throw new Error('Invalid CouchDB URL') }
 
@@ -636,6 +635,7 @@ export function installCouchDB(method: 'docker' | 'apt'): ReadableStream<Uint8Ar
 
   const currentUser = os.userInfo().username
   const containerName = 'couchdb-for-ols'
+  const repoDir = method === 'apt' ? fs.mkdtempSync(path.join(os.tmpdir(), 'mcc-couchdb-')) : ''
 
   const commands: { label: string; cmd: string; args: string[]; optional?: boolean }[] = method === 'docker'
     ? [
@@ -656,23 +656,24 @@ export function installCouchDB(method: 'docker' | 'apt'): ReadableStream<Uint8Ar
         ] },
       ]
     : [
-        { label: 'Downloading CouchDB repository key', cmd: 'curl', args: ['-sfo', path.join(tmpDir, 'couchdb-keys.asc'), 'https://couchdb.apache.org/repo/keys.asc'] },
-        { label: 'Dearmoring GPG key', cmd: 'gpg', args: ['--dearmor', '-o', path.join(tmpDir, 'couchdb-archive-keyring.gpg'), path.join(tmpDir, 'couchdb-keys.asc')] },
-        { label: 'Installing GPG key', cmd: 'sudo', args: ['cp', path.join(tmpDir, 'couchdb-archive-keyring.gpg'), '/usr/share/keyrings/couchdb-archive-keyring.gpg'] },
+        { label: 'Downloading CouchDB repository key', cmd: 'curl', args: ['-fsSL', '-o', path.join(repoDir, 'couchdb-keys.asc'), 'https://couchdb.apache.org/repo/keys.asc'] },
+        { label: 'Dearmoring GPG key', cmd: 'gpg', args: ['--batch', '--dearmor', '-o', path.join(repoDir, 'couchdb-archive-keyring.gpg'), path.join(repoDir, 'couchdb-keys.asc')] },
+        { label: 'Installing GPG key', cmd: 'sudo', args: ['install', '-m', '0644', path.join(repoDir, 'couchdb-archive-keyring.gpg'), '/usr/share/keyrings/couchdb-archive-keyring.gpg'] },
         { label: 'Updating apt repositories', cmd: 'sudo', args: ['apt', 'update'] },
         { label: 'Installing CouchDB', cmd: 'sudo', args: ['apt', 'install', '-y', 'couchdb'] },
       ]
 
   // For apt method, write the sources list file before running commands
-  if (method === 'apt') {
+  if (repoDir) {
+    const { suite, codename } = getCouchdbAptSuite()
     fs.writeFileSync(
-      path.join(tmpDir, 'couchdb.list'),
-      'deb [signed-by=/usr/share/keyrings/couchdb-archive-keyring.gpg] https://apache.jfrog.io/artifactory/couchdb-deb/ jammy main\n'
+      path.join(repoDir, 'couchdb.list'),
+      `deb [signed-by=/usr/share/keyrings/couchdb-archive-keyring.gpg] https://apache.jfrog.io/artifactory/couchdb-deb/ ${suite} main\n`
     )
     commands.splice(3, 0, {
-      label: 'Adding CouchDB apt repository',
+      label: `Adding CouchDB apt repository (${suite}${suite === codename ? '' : `, fallback for ${codename || 'missing OS codename'}`})`,
       cmd: 'sudo',
-      args: ['cp', path.join(tmpDir, 'couchdb.list'), '/etc/apt/sources.list.d/couchdb.list'],
+      args: ['install', '-m', '0644', path.join(repoDir, 'couchdb.list'), '/etc/apt/sources.list.d/couchdb.list'],
     })
   }
 
@@ -683,6 +684,7 @@ export function installCouchDB(method: 'docker' | 'apt'): ReadableStream<Uint8Ar
     async pull(controller) {
       const { done, value } = await reader.read()
       if (done) {
+        if (repoDir) fs.rmSync(repoDir, { recursive: true, force: true })
         // Wait for CouchDB to be ready after install
         controller.enqueue(encoder.encode(sseEncode({ type: 'progress', data: 'Waiting for CouchDB to be ready...' })))
         try {
