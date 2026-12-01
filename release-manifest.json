@@ -1,8 +1,8 @@
 {
   "latest": {
-    "version": "0.5.4",
-    "mccVersion": "0.5.4",
-    "openclawVersion": "2026.11.11",
+    "version": "0.5.5",
+    "mccVersion": "0.5.5",
+    "openclawVersion": "2026.11.13",
     "validated": {
       "openclaw": [
         "2026.9.9",
@@ -14,26 +14,51 @@
         "2026.11.2",
         "2026.11.6",
         "2026.11.10",
-        "2026.11.11"
+        "2026.11.11",
+        "2026.11.13"
       ],
       "hermes": [
         "0.21.5",
         "v2026.9.24"
       ]
     },
-    "releaseDate": "2026-11-30T12:19:03.142Z",
-    "notes": "- fix: MCC 不再把 gateway token 複製到 .env.local，改為一律從 ~/.openclaw/openclaw.json 讀取（每次重連都會重讀）。gateway token 輪替或改成 SecretRef 後，MCC 會自動重新連線，不再因為 .env.local 留著舊值而斷線。\n- 首次啟動（bootstrap）與 install.sh 都不再寫入 OPENCLAW_TOKEN；已存在的 .env.local 不會被修改，手動設定的 OPENCLAW_TOKEN 仍然優先採用（store SecretRef 需要這樣設定）。",
+    "releaseDate": "2026-12-01T10:20:45.542Z",
+    "notes": "- 支援 Ubuntu 26.04：CouchDB 原生 APT 安裝依系統代號選套件來源（26.04 用 resolute、24.04 用 noble）\n- 升級／回滾切換 current 連結改為原子替換，不會出現連結短暫消失（26.04 的 Rust 版 ln 不保證原子）\n- CouchDB 原生 APT 安裝預先填好設定（單機模式、管理員密碼），密碼不再出現在指令列；安裝失敗會如實回報原因，不再誤報「安裝完成」\n- Docker 版 CouchDB 的管理員密碼改用 env 檔傳入，不再出現在指令列\n- validated 新增 OpenClaw 2026.11.13（Ubuntu 24.04 與 26.04 實機 E2E 全綠）",
     "artifacts": [
       {
         "platform": "linux",
         "arch": "x64",
-        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.4/mission-control-v0.5.4-linux-x64.tar.gz",
-        "sha256": "f9d3126d720d842a6adde6cdecdb1d9352f9054132d9acda9fb3ae4e1e31d1ad",
-        "size": 26921683
+        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.5/mission-control-v0.5.5-linux-x64.tar.gz",
+        "sha256": "45c1aa0a7e21d0837a465b8576a66ba79cf6d7903aecc7675f87ad2cec91d74e",
+        "size": 26930369
       }
     ]
   },
   "history": [
+    {
+      "version": "0.5.4",
+      "mccVersion": "0.5.4",
+      "openclawVersion": "2026.11.11",
+      "validated": {
+        "openclaw": [
+          "2026.9.9",
+          "2026.10.2",
+          "2026.10.3",
+          "2026.10.5",
+          "2026.10.7",
+          "2026.10.8",
+          "2026.11.2",
+          "2026.11.6",
+          "2026.11.10",
+          "2026.11.11"
+        ],
+        "hermes": [
+          "0.21.5",
+          "v2026.9.24"
+        ]
+      },
+      "releaseDate": "2026-11-30T12:19:03.142Z"
+    },
     {
       "version": "0.5.3",
       "mccVersion": "0.5.3",
@@ -197,18 +222,6 @@
         ]
       },
       "releaseDate": "2026-10-13T18:28:19.536Z"
-    },
-    {
-      "version": "0.4.3",
-      "mccVersion": "0.4.3",
-      "openclawVersion": "2026.10.2",
-      "validated": {
-        "openclaw": [
-          "2026.9.9",
-          "2026.10.2"
-        ]
-      },
-      "releaseDate": "2026-10-13T17:39:05.594Z"
     }
   ]
 }
