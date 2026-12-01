@@ -2,11 +2,11 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
 const SCRIPT = resolve(__dirname, '../../deploy/release/upgrade.sh')
-const OLD = '0.5.4'
-const CANDIDATE = '0.5.5-rc.1'
+let oldVersion: string
+let candidate: string
 
 let dir: string
 let prefix: string
@@ -23,8 +23,8 @@ function stub(name: string, body: string) {
 
 function upgrade(healthy: boolean) {
   stub('curl', healthy
-    ? `if [[ -f "$PREFIX/started" ]]; then echo '{"mccVersion":"${CANDIDATE}"}'; else echo '{"mccVersion":"${OLD}"}'; fi`
-    : `echo '{"mccVersion":"${OLD}"}'`)
+    ? `if [[ -f "$PREFIX/started" ]]; then echo '{"mccVersion":"${candidate}"}'; else echo '{"mccVersion":"${oldVersion}"}'; fi`
+    : `echo '{"mccVersion":"${oldVersion}"}'`)
   return execFileSync('/bin/bash', [SCRIPT, tarball], {
     cwd: dir,
     env: {
@@ -42,15 +42,17 @@ function upgrade(healthy: boolean) {
   })
 }
 
-beforeEach(() => {
+function prepare(old: string, target: string) {
+  oldVersion = old
+  candidate = target
   dir = mkdtempSync(join(tmpdir(), 'mcc-upgrade-swap-'))
   prefix = join(dir, 'release')
   state = join(dir, 'state')
   bin = join(dir, 'bin')
   tarball = join(dir, 'test.tar.gz')
   current = join(prefix, 'current')
-  previous = join(prefix, 'versions', `v${OLD}`)
-  next = join(prefix, 'versions', `v${CANDIDATE}`)
+  previous = join(prefix, 'versions', `v${oldVersion}`)
+  next = join(prefix, 'versions', `v${candidate}`)
 
   mkdirSync(previous, { recursive: true })
   mkdirSync(join(state, 'data'), { recursive: true })
@@ -67,23 +69,32 @@ beforeEach(() => {
   [[ -L "$PREFIX/current" && -L "${'${@: -2:1}'}" ]]
 fi
 exec /usr/bin/mv "$@"`)
-  writeFileSync(join(dir, 'version.json'), JSON.stringify({ mccVersion: CANDIDATE }))
+  writeFileSync(join(dir, 'version.json'), JSON.stringify({ mccVersion: candidate }))
   execFileSync('tar', ['czf', tarball, '-C', dir, './version.json'])
-})
+}
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
 describe('upgrade.sh current link', () => {
   it.each([false, true])('swaps to a prerelease and cleans up (stale temp=%s)', (staleTemp) => {
+    prepare('0.5.5', '0.5.6-rc.1')
     if (staleTemp) symlinkSync(join(dir, 'does-not-exist'), `${current}.tmp`)
 
-    expect(upgrade(true)).toContain(`upgraded to Mission Control v${CANDIDATE}`)
+    expect(upgrade(true)).toContain(`upgraded to Mission Control v${candidate}`)
     expect(readlinkSync(current)).toBe(next)
     expect(readdirSync(prefix).sort()).toEqual(['current', 'started', 'versions'])
   })
 
+  it('swaps from a prerelease to its final release', () => {
+    prepare('0.5.5-rc.2', '0.5.5')
+
+    expect(upgrade(true)).toContain(`upgraded to Mission Control v${candidate}`)
+    expect(readlinkSync(current)).toBe(next)
+  })
+
   it('atomically restores the old link after a failed health check', () => {
-    expect(() => upgrade(false)).toThrow(`rolled back to v${OLD}`)
+    prepare('0.5.5', '0.5.6-rc.1')
+    expect(() => upgrade(false)).toThrow(`rolled back to v${oldVersion}`)
     expect(readlinkSync(current)).toBe(previous)
     expect(readdirSync(prefix).sort()).toEqual(['current', 'started', 'versions'])
   })

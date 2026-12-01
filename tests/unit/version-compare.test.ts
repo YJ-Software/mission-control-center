@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parseCliVersion, compareVersions, isUpdateAvailable } from '@/lib/version-compare'
+import { parseCliVersion, compareVersions, isUpdateAvailable, compareMccVersions, isMccUpdateAvailable } from '@/lib/version-compare'
 
 const OPENCLAW_BANNER = 'OpenClaw 2026.7.1-2 (0790d9f) — One CLI to rule them all'
 
@@ -33,6 +33,7 @@ describe('parseCliVersion', () => {
 describe('compareVersions', () => {
   it('sorts a -N rebuild after the bare version', () => {
     expect(compareVersions('2026.7.1-2', '2026.7.1')).toBeGreaterThan(0)
+    expect(compareVersions('2026.9.4', '2026.9.4-2')).toBeLessThan(0)
     expect(compareVersions('2026.7.1', '2026.7.1-2')).toBeLessThan(0)
   })
 
@@ -81,5 +82,35 @@ describe('isUpdateAvailable', () => {
   it('reproduces the reported case end to end', () => {
     const installed = parseCliVersion(OPENCLAW_BANNER, 'OpenClaw')
     expect(isUpdateAvailable(installed, '2026.7.1-2')).toBe(false)
+  })
+})
+
+
+describe('MCC SemVer precedence', () => {
+  it.each([
+    ['0.5.5-rc.2', '0.5.5'],
+    ['0.5.5', '0.5.6-rc.1'],
+    ['0.5.6-rc.1', '0.5.6-rc.2'],
+    ['0.5.6-rc.9', '0.5.6-rc.10'],
+    ['0.5.6-77', '0.5.6-alpha'],
+    ['0.5.6-RC', '0.5.6-rc'],
+    ['0.5.6-alpha', '0.5.6-alpha.1'],
+    ['0.5.6-alpha-10', '0.5.6-alpha-2'],
+    ['0.5.6-rc.9007199254740992', '0.5.6-rc.9007199254740993'],
+  ])('orders %s before %s', (older, newer) => {
+    expect(compareMccVersions(older, newer)).toBeLessThan(0)
+    expect(isMccUpdateAvailable(older, newer)).toBe(true)
+    expect(isMccUpdateAvailable(newer, older)).toBe(false)
+  })
+
+  it('treats equal versions and different build metadata as the same precedence', () => {
+    expect(compareMccVersions('0.5.6-rc.2', '0.5.6-rc.2')).toBe(0)
+    expect(compareMccVersions('0.5.6-rc.2+build.001', '0.5.6-rc.2+build.2')).toBe(0)
+    expect(isMccUpdateAvailable('0.5.6', '0.5.6')).toBe(false)
+  })
+
+  it('does not offer an upgrade when a version is missing or invalid', () => {
+    expect(isMccUpdateAvailable('', '0.5.6')).toBe(false)
+    expect(isMccUpdateAvailable('0.5.6', '0.6.0-rc.01')).toBe(false)
   })
 })

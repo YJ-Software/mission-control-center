@@ -1,5 +1,6 @@
 import { readAllJobsSync, upsertJobMeta, appendLogLine, compactAndPrune } from './store'
 import { getVersionInfo } from '@/lib/version'
+import { compareMccVersions, parseMccVersion } from '@/lib/version-compare'
 import type { JobMeta } from './types'
 import { isJobLive } from './live'
 
@@ -35,7 +36,8 @@ function recoverJob(
     job.status === 'restarting' &&
     job.expectedVersion &&
     opts.currentVersion &&
-    job.expectedVersion === opts.currentVersion
+    (job.expectedVersion === opts.currentVersion ||
+      compareMccVersions(parseMccVersion(job.expectedVersion), parseMccVersion(opts.currentVersion)) === 0)
   ) {
     const finishedAt = new Date().toISOString()
     const updated = {

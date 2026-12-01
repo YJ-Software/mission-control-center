@@ -9,6 +9,7 @@ import {
   clearRestartPending, listLongRuns, longRunBusyBody, markRestartPending, registerLongRun, RestartPendingError, unregisterLongRun,
 } from '@/lib/long-running'
 import { checkRestartGate, parseForce, waitForInstallsPhase } from '@/lib/restart-guard'
+import { isMccUpdateAvailable } from '@/lib/version-compare'
 import { tightenOpenclawTempRoots } from '@/lib/openclaw/temp-root-perms'
 
 /** 備份/還原進行中，這些動作會把它打斷（還原中途被重啟可能留下搬到一半的資料） */
@@ -299,16 +300,7 @@ const actions: Record<string, ActionHandler> = {
     const currentDisplay = versionInfo.version
     const { parseMccVersion } = await import('@/lib/version')
     const latestMcc = manifest.latest.mccVersion || parseMccVersion(manifest.latest.version)
-    const cmp = (a: string, b: string) => {
-      const pa = a.split('.').map(n => parseInt(n, 10) || 0)
-      const pb = b.split('.').map(n => parseInt(n, 10) || 0)
-      for (let i = 0; i < 3; i++) {
-        const d = (pa[i] || 0) - (pb[i] || 0)
-        if (d !== 0) return d
-      }
-      return 0
-    }
-    if (cmp(latestMcc, currentMcc) <= 0) {
+    if (!isMccUpdateAvailable(currentMcc, latestMcc)) {
       return { success: true, output: `Already at latest ${currentDisplay}` }
     }
 

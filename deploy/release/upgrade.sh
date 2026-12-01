@@ -195,9 +195,8 @@ drain_cgroup() {
 
 # The version the service is ACTUALLY serving, per /api/health. This — not the
 # `current` symlink — is the source of truth for "is an upgrade needed?".
-running_version() {
-  local body v
-  body="$(curl -sf "$HEALTH_URL" 2>/dev/null || true)"
+health_version() {
+  local body="$1" v
   v="$(printf '%s' "$body" | sed -En 's/.*"mccVersion": *"([^"]+)".*/\1/p' | head -1)"
   # Legacy semver-only builds predate mccVersion; there `version` IS the bare
   # semver. Paired builds expose both, so mccVersion always wins above.
@@ -245,7 +244,7 @@ HEALTH_URL="http://127.0.0.1:$PORT/api/health"
 # while the old process keeps serving, and every re-run would report "nothing to
 # do" while the stale code stayed live. An unreachable health endpoint yields an
 # empty RUNNING_VERSION, which correctly falls through to the upgrade.
-RUNNING_VERSION="$(running_version)"
+RUNNING_VERSION="$(health_version "$(curl -sf "$HEALTH_URL" 2>/dev/null || true)")"
 
 if [[ "$VERSION" == "$CURRENT_VERSION" && "$VERSION" == "$RUNNING_VERSION" ]]; then
   log "v$VERSION is already the running version — nothing to do"
@@ -379,9 +378,7 @@ log "waiting up to ${HEALTH_TIMEOUT}s for v$VERSION on $HEALTH_URL …"
 HEALTHY=""
 for i in $(seq 1 "$HEALTH_TIMEOUT"); do
   RESPONSE="$(curl -sf "$HEALTH_URL" 2>/dev/null || true)"
-  # Match either "mccVersion":"X.Y.Z" (post-pairing builds expose it) or
-  # the legacy "version":"X.Y.Z" (semver-only builds before openclaw pairing).
-  if echo "$RESPONSE" | grep -qE "\"(mccVersion|version)\":\"$VERSION\""; then
+  if [[ "$(health_version "$RESPONSE")" == "$VERSION" ]]; then
     HEALTHY=yes
     break
   fi

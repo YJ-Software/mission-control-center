@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { fetchManifest, getConfiguredManifestUrl, pickArtifact } from '@/lib/upgrade/manager'
 import { getVersionInfo, parseMccVersion } from '@/lib/version'
-import { isUpdateAvailable } from '@/lib/version-compare'
+import { isMccUpdateAvailable } from '@/lib/version-compare'
 import { agentRuntimeKind } from '@/lib/agent-runtime/selection'
 import { getHermesVersion } from '@/lib/agent-runtime/hermes-host'
 import { readInstalledOpenclawVersion } from '@/lib/openclaw/installed-version'
@@ -27,10 +27,9 @@ export async function GET(request: Request) {
   try {
     const manifest = await fetchManifest(manifestUrl)
     const info = getVersionInfo()
-    // Compare semver, not the display string — display contains the openclaw
-    // prefix (e.g. "2026.6.1-v0.3.52") which would break the per-segment cmp.
+    // Older display versions include the OpenClaw prefix (e.g. "2026.6.1-v0.3.52").
     const latestMcc = manifest.latest.mccVersion || parseMccVersion(manifest.latest.version)
-    const hasUpdate = isUpdateAvailable(info.mccVersion, latestMcc)
+    const hasUpdate = isMccUpdateAvailable(info.mccVersion, latestMcc)
     const artifact = pickArtifact(manifest)
     // Is the NEW release validated against the backend running here? Only
     // matters when there's actually an update to offer — the UI only shows

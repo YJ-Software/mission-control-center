@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
+export { parseMccVersion } from './version-compare'
+
 interface VersionInfo {
   /** Display version. Since P1 this is the bare MCC semver; older builds baked `<openclaw>-v<mcc>`. */
   version: string
@@ -63,13 +65,6 @@ function loadBakedVersionJson(): BakedVersion | null {
   } catch {
     return null
   }
-}
-
-/** Extract MCC semver from a legacy display version like `2026.6.1-v0.3.52`.
- *  Returns the input unchanged for the current bare form. */
-export function parseMccVersion(s: string): string {
-  const m = s.match(/-v(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$/)
-  return m ? m[1] : s
 }
 
 const baked = loadBakedVersionJson()

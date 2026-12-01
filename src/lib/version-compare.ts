@@ -1,16 +1,4 @@
-/**
- * Version parsing + ordering shared by every "is there an update?" check.
- *
- * Each endpoint used to carry its own copy and they disagreed. `/api/services`
- * decided with `installed !== latest`, which cannot tell an upgrade from a
- * downgrade; `/api/upgrade/openclaw-check` compared per dotted segment with
- * `parseInt`, and OpenClaw's build-counter suffix made that silently wrong —
- * `parseInt('1-2')` and `parseInt('1-3')` are both `1`, so `2026.7.1-2` and
- * `2026.7.1-3` read as the same build and a real upgrade never surfaced.
- *
- * One parser, one comparator, so the header badge and the settings card can no
- * longer reach opposite conclusions about the same pair of versions.
- */
+/** Version parsing and ordering for backend and MCC update checks. */
 
 /** Matches `2026.7.1`, `2026.7.1-2`, `0.3.76`, `1.2.3-beta.1`. */
 const VERSION_TOKEN = String.raw`\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.]+)*`
@@ -72,4 +60,63 @@ export function compareVersions(a: string, b: string): number {
 export function isUpdateAvailable(installed: string, latest: string): boolean {
   if (!installed || !latest) return false
   return compareVersions(latest, installed) > 0
+}
+
+/** Extract MCC semver from a legacy display version like `2026.6.1-v0.3.52`.
+ *  Returns the input unchanged for the current bare form. */
+export function parseMccVersion(s: string): string {
+  const m = s.match(/^\d+\.\d+\.\d+(?:-\d+)?-v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/)
+  return m ? m[1] : s
+}
+
+const MCC_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+const NUMERIC_IDENTIFIER = /^\d+$/
+
+function parseMccSemver(version: string) {
+  const match = MCC_SEMVER.exec(version)
+  if (!match) return null
+  const [, major, minor, patch, prerelease] = match
+  const identifiers = prerelease?.split('.') ?? []
+  if (identifiers.some(id => /^0\d+$/.test(id))) return null
+  return { core: [major, minor, patch], identifiers }
+}
+
+function compareAscii(a: string, b: string): number {
+  return a === b ? 0 : a < b ? -1 : 1
+}
+
+function compareNumericIdentifiers(a: string, b: string): number {
+  // No leading zeros. Comparing length first preserves integer precision.
+  return a.length - b.length || compareAscii(a, b)
+}
+
+/** Compare MCC versions by SemVer precedence. Invalid input yields null. */
+export function compareMccVersions(a: string, b: string): number | null {
+  const parsedA = parseMccSemver(a)
+  const parsedB = parseMccSemver(b)
+  if (!parsedA || !parsedB) return null
+
+  for (let i = 0; i < parsedA.core.length; i++) {
+    const order = compareNumericIdentifiers(parsedA.core[i], parsedB.core[i])
+    if (order !== 0) return order
+  }
+
+  const preA = parsedA.identifiers
+  const preB = parsedB.identifiers
+  if (preA.length === 0 || preB.length === 0) return preB.length - preA.length
+
+  for (let i = 0; i < Math.min(preA.length, preB.length); i++) {
+    const numericA = NUMERIC_IDENTIFIER.test(preA[i])
+    const numericB = NUMERIC_IDENTIFIER.test(preB[i])
+    if (numericA !== numericB) return numericA ? -1 : 1
+    const order = numericA
+      ? compareNumericIdentifiers(preA[i], preB[i])
+      : compareAscii(preA[i], preB[i])
+    if (order !== 0) return order
+  }
+  return preA.length - preB.length
+}
+
+export function isMccUpdateAvailable(installed: string, latest: string): boolean {
+  return (compareMccVersions(latest, installed) ?? 0) > 0
 }

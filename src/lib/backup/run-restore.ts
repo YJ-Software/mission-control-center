@@ -7,6 +7,7 @@ import type { JobMeta, TriggerSource } from '@/lib/jobs/types'
 import { getBackendCapabilities } from '@/lib/agent-runtime/selection'
 import { restoreHermesBackup } from './hermes-backend'
 import { getVersionInfo } from '@/lib/version'
+import { isMccUpdateAvailable, parseMccVersion } from '@/lib/version-compare'
 import { getInstallInfo, scheduleServiceRestart } from '@/lib/upgrade/manager'
 import { GATEWAY_HTTP } from '@/lib/openclaw'
 import { DB_PATH } from '@/lib/db'
@@ -245,18 +246,8 @@ function checkManifest(raw: unknown): BackupManifest {
   return manifest
 }
 
-function semverGt(a: string, b: string): boolean {
-  const pa = a.split('.').map((n) => parseInt(n, 10) || 0)
-  const pb = b.split('.').map((n) => parseInt(n, 10) || 0)
-  for (let i = 0; i < 3; i++) {
-    const d = (pa[i] || 0) - (pb[i] || 0)
-    if (d !== 0) return d > 0
-  }
-  return false
-}
-
 function newerWarning(m: BackupManifest, running: string): string | null {
-  return semverGt(m.mccVersion, running)
+  return isMccUpdateAvailable(running, parseMccVersion(m.mccVersion))
     ? `警告：此備份來自較新的 MCC（${m.mccVersion}），目前執行的是 ${running}；資料庫快照的結構可能比現行程式新`
     : null
 }
