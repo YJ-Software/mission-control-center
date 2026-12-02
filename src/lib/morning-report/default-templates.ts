@@ -7,17 +7,7 @@
  * user state dir — that symlink would otherwise nuke the bundled templates.
  */
 
-import { readFileSync, existsSync } from 'fs'
-import { join } from 'path'
-
-const ASSETS_DIR = join(process.cwd(), 'assets', 'morning-report', 'default-templates')
-const DATA_DIR = join(process.cwd(), 'data', 'morning-report', 'default-templates')
-
-function loadTemplate(filename: string): string {
-  const fromAssets = join(ASSETS_DIR, filename)
-  if (existsSync(fromAssets)) return readFileSync(fromAssets, 'utf-8')
-  return readFileSync(join(DATA_DIR, filename), 'utf-8')
-}
+import { loadTemplate } from './template-files'
 
 export const DEFAULT_FORMAT_TEMPLATE = loadTemplate('_format.md')
 

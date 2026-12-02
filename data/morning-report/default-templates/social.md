@@ -62,31 +62,120 @@ web_search query:"site:x.com AI news" freshness:"pd"
 
 ---
 
-## Reddit — 使用 JSON API
+## Reddit — 優先使用 OpenCLI
 
 ### 步驟（必須按順序執行）
 
-對以下每個 subreddit，用 curl 抓取 top posts：
+1. 用 Bash 執行以下區塊一次。若執行工具回傳 session ID，先等待該次執行結束，再讀取結果。
 
 ```bash
+(
+set -eu
+umask 077
 SUBS="singularity LocalLLaMA AI_Agents ClaudeAI AgentsOfAI"
-for SUB in $SUBS; do
-  echo "=== r/$SUB ==="
-  curl -s -H "User-Agent: OpenClaw/1.0" \
-    "https://www.reddit.com/r/${SUB}/top.json?t=day&limit=3" \
-    | jq -r '.data.children[].data | "[\(.score)↑ \(.num_comments)💬] \(.title)\nhttps://reddit.com\(.permalink)\n"'
-  sleep 2
-done
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/reddit-top.XXXXXX")
+touch "$RUN_DIR/started"
+TMP="$RUN_DIR/result.tmp"
+: > "$TMP"
+FAILED=""
+SUCCEEDED=0
+
+sanitize() {
+  if grep -Eiq 'token|cookie|authorization|password|secret|bearer|session|csrf|(^|[^[:alnum:]])sid([^[:alnum:]]|$)|api[_-]?key|reddit_session=' <<< "$1"; then
+    printf '%s' '[REDACTED]'
+  else
+    printf '%s' "$1" | jq -Rrs 'gsub("[[:cntrl:]]"; " ") | .[0:300]'
+  fi
+}
+
+error_field() {
+  jq -rs --arg field "$1" '
+    select(length == 1) | .[0] | objects | select(.ok == false)
+    | .error | objects | .[$field] | strings | gsub("[[:cntrl:]]"; " ")
+  ' 2>/dev/null
+}
+
+OPENCLI_BIN=$(command -v opencli) || OPENCLI_BIN=""
+if [ -z "$OPENCLI_BIN" ] && [ -n "${HOME:-}" ]; then
+  for candidate in "$HOME/.local/bin/opencli" "$HOME/.cargo/bin/opencli" "$HOME/.npm-global/bin/opencli"; do
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      OPENCLI_BIN="$candidate"
+      break
+    fi
+  done
+fi
+
+if [ -z "$OPENCLI_BIN" ] || ! command -v jq >/dev/null; then
+  FAILED="$SUBS"
+else
+  for SUB in $SUBS; do
+    OUT=""
+    for try in 1 2; do
+      ERR_FILE=$(mktemp "$RUN_DIR/stderr.XXXXXX")
+      if RAW=$(CI=1 NO_COLOR=1 "$OPENCLI_BIN" reddit subreddit "$SUB" --sort top --time day --limit 3 -f json 2>"$ERR_FILE"); then
+        STATUS=0
+        OUT=$(jq -ces '
+          select(length == 1) | .[0]
+          | if type == "array" then .
+            elif type == "object" and .ok == true and (.data | type == "array") then .data
+            else empty end
+          | select(length > 0 and all(.[]; (.title | type == "string" and length > 0) and (.url | type == "string" and length > 0)))
+        ' <<< "$RAW" 2>/dev/null) || OUT=""
+      else
+        STATUS=$?
+        OUT=""
+      fi
+      if [ -n "$OUT" ]; then
+        rm -f "$ERR_FILE"
+        break
+      fi
+      CODE=$(error_field code <<< "$RAW") || CODE=""
+      MESSAGE=$(error_field message <<< "$RAW") || MESSAGE=""
+      DETAIL="exit=$STATUS"
+      [ -z "$CODE" ] || DETAIL="$DETAIL; error=$(sanitize "$CODE")"
+      [ -z "$MESSAGE" ] || DETAIL="$DETAIL; message=$(sanitize "$MESSAGE")"
+      if [ -z "$CODE$MESSAGE" ]; then
+        ERR=$(tail -n 1 "$ERR_FILE")
+        [ -z "$ERR" ] || DETAIL="$DETAIL; stderr=$(sanitize "$ERR")"
+      fi
+      rm -f "$ERR_FILE"
+    done
+    if [ -n "$OUT" ]; then
+      printf '=== r/%s ===\n' "$SUB" >> "$TMP"
+      jq -r '.[] | "[\(.upvotes // .score // 0)↑ \(.comments // 0)💬] \(.title)\n\(.url)\n"' <<< "$OUT" >> "$TMP"
+      SUCCEEDED=$((SUCCEEDED + 1))
+    else
+      printf '!! r/%s 兩次都抓不到（%s）\n' "$SUB" "$DETAIL" >> "$TMP"
+      FAILED="${FAILED:+$FAILED }$SUB"
+    fi
+  done
+fi
+
+if [ "$SUCCEEDED" -gt 0 ]; then
+  printf 'FETCH_OK:%s\n' "$RUN_DIR" >> "$TMP"
+else
+  printf '%s\n' 'REDDIT_FETCH_FAILED: Reddit 走備援來源' >> "$TMP"
+fi
+if [ -n "$FAILED" ]; then
+  printf 'FAILED_SUBS: %s\n' "$FAILED" >> "$TMP"
+fi
+mv "$TMP" "$RUN_DIR/result.txt"
+printf 'RUN_DIR=%s\n' "$RUN_DIR"
+)
 ```
+
+2. 只讀取此次 `RUN_DIR` 下的 `result.txt`。檔案須與 `started` 同時或更新，且有完全吻合的 `FETCH_OK:<RUN_DIR>` 行，才採用 OpenCLI 貼文。若有 `FAILED_SUBS`，只替列出的 subreddit 啟用備援。若結果不存在或驗證失敗，全部走備援。
 
 **目標**：每個 subreddit 取 top 2 則，共 10 則
 
 **每則輸出格式**：
 - **標題中文摘要**：一句話重點 + 補充 + 👍 score + 💬 comments + [來源](permalink)
 
-### 備援（僅在 JSON API 回 403/429 時）
-1. `web_search query:"site:reddit.com r/singularity AI" freshness:"pd"`
-2. 最後備援：Browser Relay（`browser action:open profile:chrome`）
+### 備援
+
+1. 針對缺漏的 subreddit 使用 `web_search query:"site:reddit.com r/singularity AI" freshness:"pd"`，將範例中的 subreddit 換成實際名稱。
+2. 最後備援：Browser Relay（`browser action:open profile:chrome`）。
+3. 使用備援時，在 Reddit 區塊標註「Reddit 走備援來源」。若只缺部分 subreddit，列出走備援的名稱。報告僅需呈現來源狀態與貼文。
 
 ---
 
