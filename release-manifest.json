@@ -1,8 +1,8 @@
 {
   "latest": {
-    "version": "0.5.6",
-    "mccVersion": "0.5.6",
-    "openclawVersion": "2026.11.13",
+    "version": "0.5.7",
+    "mccVersion": "0.5.7",
+    "openclawVersion": "2026.12.1",
     "validated": {
       "openclaw": [
         "2026.9.9",
@@ -15,26 +15,52 @@
         "2026.11.6",
         "2026.11.10",
         "2026.11.11",
-        "2026.11.13"
+        "2026.11.13",
+        "2026.12.1"
       ],
       "hermes": [
         "0.21.5",
         "v2026.9.24"
       ]
     },
-    "releaseDate": "2026-12-01T16:51:15.925Z",
-    "notes": "- 套件管理員被系統自動更新（unattended-upgrades）佔用時，安裝流程會顯示由誰佔用並等待（最多 15 分鐘），逾時明確報錯；先前會立刻失敗\n- 有其他程式持有 dpkg 鎖時不再自動執行 dpkg 修復\n- 涵蓋所有會執行 apt 的安裝：Chrome、Obsidian、VNC、CouchDB、ImunifyAV、mem0、Ollama、系統更新\n- 升級檢查正確處理預發行版（例如 0.5.6-rc.2 會看到 0.5.6 可升級）",
+    "releaseDate": "2026-12-02T14:42:13.998Z",
+    "notes": "- 晨報「社群熱點」預設範本改用 OpenCLI 抓 Reddit（Reddit 已封鎖 top.json）；未自訂過的範本會自動更新\n- E2E：新增 Hermes 模式（npm run test:e2e:hermes），支援自訂 SSH 連接埠\n- E2E：修正 ImunifyAV／NotebookLM 安裝測試誤判失敗（錯誤選擇器誤抓 Next.js 路由播報元素）\n- 已驗證 OpenClaw 2026.12.1（全新部署 E2E＋Telegram、0.5.7 smoke 23/23）",
     "artifacts": [
       {
         "platform": "linux",
         "arch": "x64",
-        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.6/mission-control-v0.5.6-linux-x64.tar.gz",
-        "sha256": "9f54fd0569979eb303307dcb44088bb15b4cbd2204c550c90d674bf5b07c87fe",
-        "size": 27045463
+        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.7/mission-control-v0.5.7-linux-x64.tar.gz",
+        "sha256": "ba1e24ce2d38d94f368e1cb18ddc2312805b734cb589eb7b58c9de313f8d9337",
+        "size": 27002172
       }
     ]
   },
   "history": [
+    {
+      "version": "0.5.6",
+      "mccVersion": "0.5.6",
+      "openclawVersion": "2026.11.13",
+      "validated": {
+        "openclaw": [
+          "2026.9.9",
+          "2026.10.2",
+          "2026.10.3",
+          "2026.10.5",
+          "2026.10.7",
+          "2026.10.8",
+          "2026.11.2",
+          "2026.11.6",
+          "2026.11.10",
+          "2026.11.11",
+          "2026.11.13"
+        ],
+        "hermes": [
+          "0.21.5",
+          "v2026.9.24"
+        ]
+      },
+      "releaseDate": "2026-12-01T16:51:15.925Z"
+    },
     {
       "version": "0.5.5",
       "mccVersion": "0.5.5",
@@ -220,20 +246,6 @@
         ]
       },
       "releaseDate": "2026-10-28T08:41:20.281Z"
-    },
-    {
-      "version": "0.4.5",
-      "mccVersion": "0.4.5",
-      "openclawVersion": "2026.10.5",
-      "validated": {
-        "openclaw": [
-          "2026.9.9",
-          "2026.10.2",
-          "2026.10.3",
-          "2026.10.5"
-        ]
-      },
-      "releaseDate": "2026-10-21T09:27:05.611Z"
     }
   ]
 }
