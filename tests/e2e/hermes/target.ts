@@ -56,12 +56,12 @@ function quote(value: string) {
 }
 
 export async function onHermes<T>(script: string, args: string[] = [], timeoutMs = 25_000): Promise<T> {
-  const { E2E_SSH_HOST: host, E2E_SSH_USER: user, E2E_SSH_KEY: keyPath } = process.env
+  const { E2E_SSH_HOST: host, E2E_SSH_USER: user, E2E_SSH_KEY: keyPath, E2E_SSH_PORT: port } = process.env
   if (!host || !user || !keyPath) throw new Error('Set E2E_SSH_HOST, E2E_SSH_USER, and E2E_SSH_KEY')
   const command = 'cd / && sudo -u hermes -H env XDG_RUNTIME_DIR=/run/user/$(id -u hermes) ' +
     'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u hermes)/bus ' +
     ['/opt/hermes/.venv/bin/python', '-c', script, ...args].map(quote).join(' ')
-  const { code, stdout, stderr } = await sshExec({ host, user, keyPath, command, timeoutMs })
+  const { code, stdout, stderr } = await sshExec({ host, user, keyPath, port, command, timeoutMs })
   if (code !== 0) {
     // Only include the exception class. Remote diagnostics may contain config values.
     const errorType = stderr.trim().split('\n').at(-1)?.match(/^([\w.]+):/)?.[1]

@@ -4,7 +4,7 @@ import { buildSshArgs } from './ssh.mjs'
 
 export async function runHermesSpecs() {
   const {
-    E2E_SSH_HOST: host, E2E_SSH_USER: user, E2E_SSH_KEY: keyPath, AUTH_PASSWORD,
+    E2E_SSH_HOST: host, E2E_SSH_USER: user, E2E_SSH_KEY: keyPath, E2E_SSH_PORT: sshPort, AUTH_PASSWORD,
     HERMES_E2E_TUNNEL_PORT: port = '43737',
   } = process.env
   if (!host || !user || !keyPath || !AUTH_PASSWORD) {
@@ -18,7 +18,7 @@ export async function runHermesSpecs() {
   }
 
   const tunnel = spawn('ssh', buildSshArgs({
-    host, user, keyPath,
+    host, user, keyPath, port: sshPort,
     extraOpts: [
       '-N', '-T', '-S', 'none',
       '-o', 'ForkAfterAuthentication=no',

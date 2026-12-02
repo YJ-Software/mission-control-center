@@ -4,6 +4,7 @@ export interface BuildSshArgsInput {
   user: string
   host: string
   keyPath: string
+  port?: string
   command?: string
   extraOpts?: string[]
 }
@@ -14,6 +15,7 @@ export interface SshExecInput {
   user: string
   host: string
   keyPath: string
+  port?: string
   command: string
   timeoutMs?: number
 }
