@@ -25,12 +25,13 @@ test.describe('ImunifyAV setup flow', () => {
     test.setTimeout(35 * 60 * 1000)
 
     await page.goto(`${baseURL}/setup`)
-    await page.getByRole('tab', { name: /防毒軟體|ImunifyAV/i }).click()
+    const tabName = /防毒軟體|ImunifyAV/i
+    await page.getByRole('tab', { name: tabName }).click()
 
     // Normalize starting state: the status panel takes a few seconds to
     // load (the `/api/setup/imunifyav/status` poll). Wait until we see
     // either the install or the purge button, then branch.
-    const installError = page.getByRole('alert')
+    const installError = page.getByRole('tabpanel', { name: tabName }).getByRole('alert')
     const serviceStatus = page.getByText(/服務狀態/)
     const installBtn = page.getByRole('button', { name: '一鍵安裝' })
     const purgeBtn = page.getByRole('button', { name: /完整移除/ }).first()
