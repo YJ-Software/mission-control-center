@@ -19,7 +19,7 @@ export function buildSshArgs({ user, host, keyPath, command, extraOpts = [] }) {
     '-o', 'ConnectTimeout=15',
     ...extraOpts,
     `${user}@${host}`,
-    command,
+    ...(command === undefined ? [] : [command]),
   ]
   return args
 }

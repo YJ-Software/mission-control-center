@@ -4,7 +4,7 @@ export interface BuildSshArgsInput {
   user: string
   host: string
   keyPath: string
-  command: string
+  command?: string
   extraOpts?: string[]
 }
 

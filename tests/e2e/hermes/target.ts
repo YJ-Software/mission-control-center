@@ -40,9 +40,10 @@ with call(method, path, data) as response:
 export async function requireHermes(request: APIRequestContext, baseURL: string | undefined) {
   const { E2E_SSH_HOST, HERMES_E2E_TUNNEL_PORT } = process.env
   const url = baseURL ? new URL(baseURL) : undefined
-  const isTunnel = url?.protocol === 'http:' && url.hostname === 'localhost' &&
+  const isLoopback = url?.hostname === 'localhost' || url?.hostname === '127.0.0.1' || url?.hostname === '[::1]'
+  const isTunnel = url?.protocol === 'http:' && isLoopback &&
     !!HERMES_E2E_TUNNEL_PORT && url.port === HERMES_E2E_TUNNEL_PORT && url.port !== '3737'
-  if (!E2E_SSH_HOST || (url?.hostname !== E2E_SSH_HOST && !isTunnel)) {
+  if (!E2E_SSH_HOST || (isLoopback ? !isTunnel : url?.hostname !== E2E_SSH_HOST)) {
     throw new Error('Set PLAYWRIGHT_BASE_URL to the Hermes throwaway or its explicit localhost SSH tunnel port')
   }
   const health = await request.get('/api/health')

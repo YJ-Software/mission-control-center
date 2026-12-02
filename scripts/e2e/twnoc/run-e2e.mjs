@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
 import { readFileSync, existsSync } from 'node:fs'
 import { writePhaseRecord } from './lib/phase-record.mjs'
+import { runHermesSpecs } from './lib/hermes-tunnel.mjs'
 
 const args = process.argv.slice(2)
 const mode = args.find(a => !a.startsWith('--')) ?? 'full'
@@ -51,6 +52,7 @@ const PHASES = {
   deploy:   () => run('npx',  ['playwright', 'test', '--project=twnoc-deploy', 'tests/e2e/twnoc/whmcs-deploy.spec.ts']),
   firewall: () => run('node', ['scripts/e2e/twnoc/setup-firewall.mjs']),
   specs:    () => run('npx',  ['playwright', 'test', '--project=mcc']),
+  'hermes-specs': runHermesSpecs,
   telegram: () => run('npx',  ['playwright', 'test', '--project=twnoc-deploy', 'tests/e2e/twnoc/whmcs-telegram-pair.spec.ts']),
 }
 
@@ -75,9 +77,10 @@ async function main() {
   switch (mode) {
     case 'full':          plan = ['rebuild', 'deploy', 'firewall', 'specs', 'telegram']; break
     case 'smoke':         plan = ['specs']; break
+    case 'hermes':        plan = ['hermes-specs']; break
     case 'firewall-only': plan = ['firewall']; break
     default:
-      console.error(`unknown mode "${mode}". Use: full | smoke | firewall-only`)
+      console.error(`unknown mode "${mode}". Use: full | smoke | hermes | firewall-only`)
       process.exit(2)
   }
 

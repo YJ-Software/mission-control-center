@@ -17,6 +17,7 @@
     "test:e2e:full": "node scripts/e2e/twnoc/run-e2e.mjs full",
     "test:e2e:full:dry": "node scripts/e2e/twnoc/run-e2e.mjs full --dry-run",
     "test:e2e:smoke": "node scripts/e2e/twnoc/run-e2e.mjs smoke",
+    "test:e2e:hermes": "node scripts/e2e/twnoc/run-e2e.mjs hermes",
     "test:e2e:firewall": "node scripts/e2e/twnoc/run-e2e.mjs firewall-only",
     "test:e2e:rebuild": "node scripts/e2e/twnoc/rebuild-vps.mjs",
     "test:e2e:deploy": "playwright test --project=twnoc-deploy tests/e2e/twnoc/whmcs-deploy.spec.ts",
