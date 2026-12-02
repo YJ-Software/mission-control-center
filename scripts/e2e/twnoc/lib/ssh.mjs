@@ -8,9 +8,14 @@ export function expandHome(path) {
   return path
 }
 
-export function buildSshArgs({ user, host, keyPath, command, extraOpts = [] }) {
+/** @param {import('./ssh.d.ts').BuildSshArgsInput} input */
+export function buildSshArgs({ user, host, keyPath, port, command, extraOpts = [] }) {
+  if (port !== undefined && (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535)) {
+    throw new Error('E2E_SSH_PORT must be a TCP port from 1 to 65535')
+  }
   const args = [
     '-i', expandHome(keyPath),
+    ...(port === undefined ? [] : ['-p', port]),
     '-o', 'BatchMode=yes',
     '-o', 'StrictHostKeyChecking=no',
     '-o', 'UserKnownHostsFile=/dev/null',
@@ -19,7 +24,7 @@ export function buildSshArgs({ user, host, keyPath, command, extraOpts = [] }) {
     '-o', 'ConnectTimeout=15',
     ...extraOpts,
     `${user}@${host}`,
-    command,
+    ...(command === undefined ? [] : [command]),
   ]
   return args
 }
@@ -27,10 +32,11 @@ export function buildSshArgs({ user, host, keyPath, command, extraOpts = [] }) {
 /**
  * Run a command over SSH. Resolves with {code, stdout, stderr}.
  * Never throws on non-zero exit — caller decides what's an error.
+ * @param {import('./ssh.d.ts').SshExecInput} input
  */
-export function sshExec({ user, host, keyPath, command, timeoutMs = 60_000 }) {
+export function sshExec({ user, host, keyPath, port, command, timeoutMs = 60_000 }) {
   return new Promise(resolve => {
-    const child = spawn('ssh', buildSshArgs({ user, host, keyPath, command }))
+    const child = spawn('ssh', buildSshArgs({ user, host, keyPath, port, command }))
     let stdout = '', stderr = ''
     const timer = setTimeout(() => { child.kill('SIGKILL') }, timeoutMs)
     child.stdout.on('data', d => { stdout += d })
