@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import { and, eq } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import * as schema from './schema'
 import path from 'path'
@@ -8,6 +9,8 @@ import { applyPendingDbRestoreOnce } from './backup/pending-db-restore'
 import { reconcileStaleBackupLogs } from './backup/reconcile'
 import { runBackupSecretsCleanup } from './backup/secrets'
 import { registerDbConnection } from './db-close'
+import { loadTemplate } from './morning-report/template-files'
+import { hashTemplateContent, writeTemplateVersion } from './morning-report/template-version-store'
 
 export { closeDb } from './db-close'
 
@@ -43,6 +46,30 @@ sqlite.pragma('foreign_keys = ON')
 registerDbConnection(sqlite)
 
 export const db = drizzle(sqlite, { schema })
+
+// SHA-256 of the exact bundled social.md bytes from 40933ed and c8fff81.
+const previousSocialDefaults = new Set([
+  'c79e71e2b4d0e70d6f42a6a1e7c1ff3ba5aa76a7ba409ff122a38d925077e205',
+  '5eb7a7f82d9067f871c2a22280eae0eda0067124d36d9a317697aa34a4868c73',
+])
+
+function migrateSocialTemplate() {
+  const topics = schema.morningReportTopics
+  const social = eq(topics.id, 'social')
+  const previous = db.select({ template: topics.template }).from(topics).where(social).get()?.template
+  if (!previous || !previousSocialDefaults.has(hashTemplateContent(previous))) return
+
+  const content = loadTemplate('social.md')
+  if (content === previous) return
+
+  db.transaction(tx => {
+    const { changes } = tx.update(topics).set({ template: content })
+      .where(and(social, eq(topics.template, previous))).run()
+    if (changes > 0) {
+      writeTemplateVersion(tx, { scope: 'topic', refId: 'social', content, previous })
+    }
+  })
+}
 
 // Run migrations on startup
 export function initDb() {
@@ -406,6 +433,7 @@ export function initDb() {
   for (const t of topicSeeds) {
     upsertTopic.run(t.id, t.name, t.emoji, t.sortOrder, t.cronTime, t.timeout, t.output)
   }
+  migrateSocialTemplate()
 
   // Seed default morning report config
   const defaultConfigs = [

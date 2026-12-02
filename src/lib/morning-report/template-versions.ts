@@ -1,7 +1,15 @@
-import { createHash } from 'crypto'
 import { db } from '@/lib/db'
 import { morningReportTemplateVersions } from '@/lib/schema'
-import { and, eq, desc, sql } from 'drizzle-orm'
+import { and, eq, desc } from 'drizzle-orm'
+import {
+  MAX_VERSIONS_PER_REF,
+  writeTemplateVersion,
+  type RecordVersionInput,
+  type TemplateScope,
+  type VersionOrigin,
+} from './template-version-store'
+
+export type { RecordVersionInput, TemplateScope, VersionOrigin } from './template-version-store'
 
 /**
  * Edit history for operator-editable templates.
@@ -17,16 +25,6 @@ import { and, eq, desc, sql } from 'drizzle-orm'
  * case where history matters most.
  */
 
-export type TemplateScope = 'topic' | 'format' | 'config'
-
-/** How a version came to exist. `baseline` is the pre-existing value captured
- *  the first time a ref is versioned — see recordTemplateVersion. */
-export type VersionOrigin = 'baseline' | 'save' | 'reset-default' | 'restore'
-
-/** Versions kept per ref. Plain text a few KB each; this is a spam bound, not
- *  a space concern. */
-const MAX_VERSIONS_PER_REF = 50
-
 export interface TemplateVersionRow {
   id: number
   scope: string
@@ -36,61 +34,6 @@ export interface TemplateVersionRow {
   origin: string
   note: string | null
   createdAt: number
-}
-
-function hash(content: string): string {
-  return createHash('sha256').update(content, 'utf8').digest('hex')
-}
-
-function newestVersion(scope: TemplateScope, refId: string): TemplateVersionRow | undefined {
-  return db
-    .select()
-    .from(morningReportTemplateVersions)
-    .where(and(
-      eq(morningReportTemplateVersions.scope, scope),
-      eq(morningReportTemplateVersions.refId, refId),
-    ))
-    .orderBy(desc(morningReportTemplateVersions.id))
-    .limit(1)
-    .get() as TemplateVersionRow | undefined
-}
-
-function insert(
-  scope: TemplateScope,
-  refId: string,
-  content: string,
-  origin: VersionOrigin,
-  note?: string,
-): void {
-  db.insert(morningReportTemplateVersions)
-    .values({ scope, refId, content, contentHash: hash(content), origin, note: note ?? null })
-    .run()
-}
-
-/** Drop everything past the newest MAX_VERSIONS_PER_REF for this ref. */
-function prune(scope: TemplateScope, refId: string): void {
-  db.run(sql`
-    DELETE FROM morning_report_template_versions
-     WHERE scope = ${scope} AND ref_id = ${refId}
-       AND id NOT IN (
-         SELECT id FROM morning_report_template_versions
-          WHERE scope = ${scope} AND ref_id = ${refId}
-          ORDER BY id DESC
-          LIMIT ${MAX_VERSIONS_PER_REF}
-       )
-  `)
-}
-
-export interface RecordVersionInput {
-  scope: TemplateScope
-  refId: string
-  /** The content being saved. */
-  content: string
-  /** What the template held immediately before this write, when the caller can
-   *  cheaply read it. Used only to seed the baseline (see below). */
-  previous?: string
-  origin?: VersionOrigin
-  note?: string
 }
 
 /**
@@ -111,18 +54,8 @@ export interface RecordVersionInput {
  * Never throws: losing a history entry must not fail the save it accompanies.
  */
 export function recordTemplateVersion(input: RecordVersionInput): void {
-  const { scope, refId, content, previous, origin = 'save', note } = input
   try {
-    const latest = newestVersion(scope, refId)
-
-    if (!latest && previous !== undefined && previous !== '' && previous !== content) {
-      insert(scope, refId, previous, 'baseline')
-    }
-
-    if (latest?.contentHash === hash(content)) return
-
-    insert(scope, refId, content, origin, note)
-    prune(scope, refId)
+    writeTemplateVersion(db, input)
   } catch (err) {
     console.warn('[template-versions] failed to record version:', (err as Error).message)
   }
