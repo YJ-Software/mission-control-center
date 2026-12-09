@@ -20,6 +20,7 @@ async function openChat(page: Page, session: string) {
     })
   })
   await page.goto('/chat')
+  await expect(page.getByRole('button', { name: session, exact: true })).toBeVisible()
   await expect(page.locator('textarea')).toBeEnabled({ timeout: 20_000 })
   return frames
 }
@@ -28,7 +29,7 @@ async function send(page: Page, prompt: string) {
   const input = page.locator('textarea')
   await input.fill(prompt)
   await input.press('Enter')
-  await expect(page.locator('[data-role="user"]').filter({ hasText: prompt })).toBeVisible()
+  await expect(page.locator('[data-role="user"]').filter({ hasText: prompt }).first()).toBeVisible()
 }
 
 test('sends and streams a real reply after the API key repair', async ({ loggedInPage: page }) => {
