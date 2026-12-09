@@ -59,8 +59,10 @@ function unknownIdentity(run: Record<string, unknown>) {
 }
 
 interface RunState {
+  sessionKey: string
   text: string
   notice?: string
+  acknowledged?: boolean
   controller: AbortController
 }
 
@@ -89,9 +91,8 @@ export class UnsupportedOnHermes extends Error {
 
 export class HermesChatBridge {
   private seq = 0
-  /** run_id -> session key, so stream frames can be addressed to the right chat. */
-  private runSessions = new Map<string, string>()
-  private unknownRuns = new Map<string, { sessionKey: string; state: RunState; identity: NonNullable<ReturnType<typeof unknownIdentity>> }>()
+  private activeRuns = new Map<string, RunState>()
+  private unknownRuns = new Map<string, { state: RunState; identity: NonNullable<ReturnType<typeof unknownIdentity>> }>()
   private readonly fetchImpl: typeof fetch
   private readonly approvals: HermesApprovals
 
@@ -205,7 +206,7 @@ export class HermesChatBridge {
     if (!key) return { messages: [] }
     const limit = typeof params.limit === 'number' ? params.limit : 200
     const withUnknown = (messages: unknown[]) => {
-      const unknownRunId = [...this.unknownRuns].find(([, run]) => run.sessionKey === key)?.[0]
+      const unknownRunId = [...this.unknownRuns].find(([, run]) => run.state.sessionKey === key)?.[0]
       return { messages, ...(unknownRunId ? { unknownRunId } : {}) }
     }
     // A session that does not exist yet is an empty transcript (the chat panel
@@ -243,21 +244,25 @@ export class HermesChatBridge {
       }
     }
     await this.http(`${path}/resolve-unknown`, { method: 'POST', body: JSON.stringify(identity) })
-    const unknown = this.unknownRuns.get(runId)
-    if (unknown) {
-      this.unknownRuns.delete(runId)
-      this.emitTerminal(runId, unknown.sessionKey, 'cancelled', {}, unknown.state)
+    const state = this.unknownRuns.get(runId)?.state ?? this.activeRuns.get(runId)
+    this.unknownRuns.delete(runId)
+    if (state) {
+      if (state.acknowledged) return { ok: true }
+      // The pump can still hold a snapshot taken before resolve-unknown committed.
+      state.acknowledged = true
+      state.controller.abort()
     }
+    this.emitChat(this.chatPayload(runId, state?.sessionKey ?? sessionKey, 'aborted', state ? this.withNotice(state) : ''))
     return { ok: true }
   }
 
   /** Newest still-running run for a session, if any. */
   private activeRunFor(sessionKey: string): string {
     for (const [runId, run] of this.unknownRuns) {
-      if (run.sessionKey === sessionKey) return runId
+      if (run.state.sessionKey === sessionKey) return runId
     }
-    for (const [runId, key] of [...this.runSessions].reverse()) {
-      if (key === sessionKey) return runId
+    for (const [runId, state] of [...this.activeRuns].reverse()) {
+      if (state.sessionKey === sessionKey && !state.acknowledged) return runId
     }
     return ''
   }
@@ -320,10 +325,10 @@ export class HermesChatBridge {
 
   /** Consume the single upstream stream, then use run GET to recover from any disconnect. */
   async pump(runId: string, sessionKey: string): Promise<void> {
-    if (this.runSessions.has(runId) || this.unknownRuns.has(runId)) return
+    if (this.activeRuns.has(runId) || this.unknownRuns.has(runId)) return
     const path = `/v1/runs/${encodeURIComponent(runId)}`
-    const state: RunState = { text: '', controller: new AbortController() }
-    this.runSessions.set(runId, sessionKey)
+    const state: RunState = { sessionKey, text: '', controller: new AbortController() }
+    this.activeRuns.set(runId, state)
     const legacyTools = new Map<string, string[]>()
     try {
       try {
@@ -333,6 +338,7 @@ export class HermesChatBridge {
         ])
         const res = await this.http(`${path}/events`, { signal })
         for await (const evt of readSse(res)) {
+          if (state.acknowledged) return
           if (evt.event === 'message.delta') {
             state.text += String(evt.delta ?? '')
             this.emitChat(this.chatPayload(runId, sessionKey, 'delta', this.withNotice(state)))
@@ -354,15 +360,16 @@ export class HermesChatBridge {
           }
         }
       } catch (err) {
+        if (state.acknowledged) return
         if (isPermanentRunError(err)) {
           this.emitError(runId, sessionKey, this.withNotice(state, err.message))
           return
         }
       }
-      await this.reconcile(path, runId, sessionKey, state)
+      if (!state.acknowledged) await this.reconcile(path, runId, sessionKey, state)
     } finally {
       this.approvals.clearRun(runId)
-      this.runSessions.delete(runId)
+      this.activeRuns.delete(runId)
     }
   }
 
@@ -372,6 +379,7 @@ export class HermesChatBridge {
 
   private approvalTimeout(runId: string, sessionKey: string, state: RunState) {
     return (accepted: boolean) => {
+      if (state.acknowledged) return
       state.notice = accepted
         ? 'Hermes 審核逾時，已自動拒絕。'
         : 'Hermes 審核逾時，無法送出拒絕，正在停止執行。'
@@ -403,6 +411,7 @@ export class HermesChatBridge {
   }
 
   private emitTerminal(runId: string, sessionKey: string, status: string, run: Record<string, unknown>, state: RunState): void {
+    if (state.acknowledged) return
     if (status === 'completed') {
       this.emitChat(this.chatPayload(runId, sessionKey, 'final', this.withNotice(state, String(run.output ?? state.text))))
     } else if (status === 'cancelled' || status === 'interrupted') {
@@ -427,12 +436,13 @@ export class HermesChatBridge {
         const timeout = Math.max(1, Math.min(deadline - Date.now(), this.opts.timeoutMs ?? DEFAULT_TIMEOUT_MS))
         const res = await this.http(path, { signal: AbortSignal.any([state.controller.signal, AbortSignal.timeout(timeout)]) })
         const run = await res.json() as Record<string, unknown>
+        if (state.acknowledged) return
         const status = String(run.status ?? '')
         lastStatus = status
         consecutiveFailures = 0
         const identity = unknownIdentity(run)
         if (identity) {
-          this.unknownRuns.set(runId, { sessionKey, state, identity })
+          this.unknownRuns.set(runId, { state, identity })
           this.emitChat(this.chatPayload(runId, sessionKey, 'unknown', this.withNotice(state)))
           return
         }
@@ -452,6 +462,7 @@ export class HermesChatBridge {
           waitingSince = undefined
         }
       } catch (err) {
+        if (state.acknowledged) return
         if (isPermanentRunError(err)) {
           this.emitError(runId, sessionKey, this.withNotice(state, err.message))
           return
@@ -467,13 +478,16 @@ export class HermesChatBridge {
     }
 
     await this.approvals.waitForExpiry(runId)
+    if (state.acknowledged) return
     if (state.controller.signal.aborted || lastStatus === 'waiting_for_approval') {
+      let message: string
       try {
         await this.http(`${path}/stop`, { method: 'POST', body: '{}' })
-        this.emitError(runId, sessionKey, this.withNotice(state, 'Hermes 審核逾時，已要求停止執行。'))
+        message = 'Hermes 審核逾時，已要求停止執行。'
       } catch {
-        this.emitError(runId, sessionKey, this.withNotice(state, 'Hermes 審核逾時，無法停止執行。'))
+        message = 'Hermes 審核逾時，無法停止執行。'
       }
+      if (!state.acknowledged) this.emitError(runId, sessionKey, this.withNotice(state, message))
       return
     }
     const detail = lastStatus && ACTIVE_RUN_STATES.has(lastStatus) ? ` (last status: ${lastStatus})` : ''

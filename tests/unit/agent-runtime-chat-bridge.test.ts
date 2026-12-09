@@ -342,15 +342,56 @@ describe('Hermes canonical run controls', () => {
     await expect(bridge.call('chat.history', { sessionKey: session })).resolves.toEqual({ messages: [] })
   })
 
-  it('recovers the identity if Stop races with reconciliation', async () => {
+  it('acknowledges an explicitly addressed run without a local pump', async () => {
     const respond = vi.fn(() => json({ outcome: 'interrupted' }))
-    const { bridge } = makeBridge({
+    const { bridge, frames } = makeBridge({
       [`${run}/stop`]: () => Response.json({ error: { code: 'unknown_execution' } }, { status: 409 }),
       [`${run}/resolve-unknown`]: respond,
       [run]: () => json(canonical.unknown),
     })
     await expect(bridge.call('chat.abort', { sessionKey: session, runId: 'canonical' })).resolves.toEqual({ ok: true })
     expect(respond).toHaveBeenCalledTimes(1)
+    expect(chatPayloads(frames)).toMatchObject([{ state: 'aborted', runId: 'canonical', sessionKey: session }])
+  })
+
+  it('keeps an acknowledged run aborted when an older reconciliation response arrives', async () => {
+    let markReconcileStarted!: () => void
+    const reconcileStarted = new Promise<void>((resolve) => { markReconcileStarted = resolve })
+    let deliverReconcile!: (response: Response) => void
+    const delayedReconcile = new Promise<Response>((resolve) => { deliverReconcile = resolve })
+    const getRun = vi.fn<() => Response | Promise<Response>>(() => json(canonical.unknown)).mockImplementationOnce(() => {
+      markReconcileStarted()
+      return delayedReconcile
+    })
+    const stop = vi.fn(() => Response.json({ error: { code: 'unknown_execution' } }, { status: 409 }))
+    const respond = vi.fn((_init?: RequestInit) => json({ outcome: 'interrupted' }))
+    const { bridge, frames } = makeBridge({
+      [`${run}/events`]: () => sseResponse([]),
+      [`${run}/stop`]: stop,
+      [`${run}/resolve-unknown`]: respond,
+      [run]: getRun,
+    })
+    const pump = bridge.pump('canonical', session)
+    await reconcileStarted
+    const staleSnapshot = json(canonical.unknown)
+    const ack = await bridge.call('chat.abort', { sessionKey: session })
+      .finally(() => deliverReconcile(staleSnapshot))
+    await pump
+
+    expect(ack).toEqual({ ok: true })
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(getRun).toHaveBeenCalledTimes(2)
+    expect(respond).toHaveBeenCalledTimes(1)
+    expect(respond.mock.calls[0][0]).toMatchObject({
+      method: 'POST', body: JSON.stringify({
+        admission_id: canonical.unknown.admission_id, execution_generation: canonical.unknown.execution_generation,
+      }),
+    })
+    expect({
+      states: chatPayloads(frames).map(({ state }) => state),
+      history: await bridge.call('chat.history', { sessionKey: session }),
+    }).toEqual({ states: ['aborted'], history: { messages: [] } })
+    expect(chatPayloads(frames)[0]).toMatchObject({ runId: 'canonical', sessionKey: session })
   })
 })
 
