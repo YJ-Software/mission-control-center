@@ -372,6 +372,73 @@ describe('Hermes canonical run controls', () => {
     expect(chatPayloads(frames).map(({ state }) => state)).toEqual(['unknown', 'aborted'])
   })
 
+  it('retries successfully after a shared acknowledgement fails', async () => {
+    const resolveUnknown = vi.fn(() => json({ run_id: 'canonical', outcome: 'interrupted' }))
+      .mockImplementationOnce(() => new Response(null, { status: 500 }))
+    const { bridge, frames } = makeBridge({
+      [`${run}/events`]: () => sseResponse([]),
+      [`${run}/resolve-unknown`]: resolveUnknown,
+      [run]: () => json(canonical.unknown),
+    })
+    await bridge.pump('canonical', session)
+
+    const params = { sessionKey: session }
+    const results = await Promise.allSettled([
+      bridge.call('chat.abort', params),
+      bridge.call('chat.abort', params),
+    ])
+    expect(results).toEqual([
+      { status: 'rejected', reason: expect.objectContaining({ status: 500 }) },
+      { status: 'rejected', reason: expect.objectContaining({ status: 500 }) },
+    ])
+    expect(resolveUnknown).toHaveBeenCalledTimes(1)
+    expect(chatPayloads(frames).map(({ state }) => state)).toEqual(['unknown'])
+    await expect(bridge.call('chat.history', params)).resolves.toMatchObject({ unknownRunId: 'canonical' })
+
+    await expect(bridge.call('chat.abort', params)).resolves.toEqual({ ok: true })
+    expect(resolveUnknown).toHaveBeenCalledTimes(2)
+    expect(chatPayloads(frames).map(({ state }) => state)).toEqual(['unknown', 'aborted'])
+    await expect(bridge.call('chat.history', params)).resolves.toEqual({ messages: [] })
+  })
+
+  it('retains the 256 newest acknowledged runs and evicts oldest first', async () => {
+    const runIds = Array.from({ length: 258 }, (_, index) => `run-${String(index).padStart(3, '0')}`)
+    const stop = () => Response.json({ error: { code: 'unknown_execution' } }, { status: 409 })
+    const resolveUnknown = vi.fn((runId: string) => json({ run_id: runId, outcome: 'interrupted' }))
+    const routes: Record<string, () => Response> = {}
+    for (const runId of runIds) {
+      const path = `/v1/runs/${runId}`
+      routes[`${path}/stop`] = stop
+      routes[`${path}/resolve-unknown`] = () => resolveUnknown(runId)
+      routes[path] = () => json({ ...canonical.unknown, admission_id: `admission-${runId}` })
+    }
+    const { bridge, fetchImpl } = makeBridge(routes)
+    const acknowledge = (runId: string) => bridge.call('chat.abort', { sessionKey: session, runId })
+
+    for (const runId of runIds.slice(0, 256)) {
+      await acknowledge(runId)
+    }
+    await expect(acknowledge(runIds[0])).resolves.toEqual({ ok: true })
+    expect(resolveUnknown).toHaveBeenCalledTimes(256)
+    for (const runId of runIds.slice(256)) {
+      await acknowledge(runId)
+    }
+    expect(resolveUnknown).toHaveBeenCalledTimes(258)
+
+    vi.mocked(fetchImpl).mockClear()
+    for (const runId of runIds.slice(2)) {
+      await expect(acknowledge(runId)).resolves.toEqual({ ok: true })
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    for (const runId of runIds.slice(0, 2)) {
+      await expect(acknowledge(runId)).resolves.toEqual({ ok: true })
+      expect(fetchImpl).toHaveBeenCalledWith(
+        `${BASE}/v1/runs/${runId}/resolve-unknown`, expect.objectContaining({ method: 'POST' }),
+      )
+    }
+  })
+
   it('acknowledges an explicitly addressed run without a local pump', async () => {
     const respond = vi.fn(() => json({ outcome: 'interrupted' }))
     const { bridge, frames } = makeBridge({

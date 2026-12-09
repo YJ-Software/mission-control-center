@@ -77,6 +77,8 @@ function summarizeOutput(output: unknown): string {
 // Hook
 // ---------------------------------------------------------------------------
 
+const MAX_ENDED_RUN_IDS = 256
+
 export function useChatSession(sessionKey: string | null) {
   const { sendRpc, addChatListener, addToolStreamListener, connected, gatewayReady } = useWebSocket()
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -85,6 +87,7 @@ export function useChatSession(sessionKey: string | null) {
   const [acknowledgeError, setAcknowledgeError] = useState(false)
   const [streamingText, setStreamingText] = useState('')
   const currentRunIdRef = useRef<string | null>(null)
+  const endedRunIdsRef = useRef(new Set<string>())
   const streamingTextRef = useRef('')
   // Track active tool calls for the current streaming message
   const activeToolCallsRef = useRef<Map<string, ToolCall>>(new Map())
@@ -191,9 +194,16 @@ export function useChatSession(sessionKey: string | null) {
     const unsubscribe = addChatListener((payload: ChatEventPayload) => {
       if (payload.sessionKey !== sessionKey) return
       const { runId, state } = payload
-      const currentRunId = currentRunIdRef.current
-      if (runId && currentRunId && runId !== currentRunId
-        && (state === 'aborted' || state === 'final' || state === 'error')) return
+      if (runId && (state === 'aborted' || state === 'final' || state === 'error')) {
+        // Queue notices and injected replies can carry a different run ID.
+        const endedRunIds = endedRunIdsRef.current
+        if (endedRunIds.has(runId)) return
+        endedRunIds.add(runId)
+        if (endedRunIds.size > MAX_ENDED_RUN_IDS) {
+          const oldest = endedRunIds.values().next()
+          if (!oldest.done) endedRunIds.delete(oldest.value)
+        }
+      }
       chatEventGenRef.current++
 
       if (payload.state === 'unknown') {

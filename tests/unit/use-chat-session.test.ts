@@ -125,4 +125,41 @@ describe('chat session terminal frames', () => {
     expect(render().isStreaming).toBe(false)
     expect(render().messages.at(-1)).toMatchObject({ state: 'complete', content: 'Done', runId: idempotencyKey })
   })
+
+  it('shows an OpenClaw inject final from another producer during streaming', async () => {
+    const render = mountChatSession()
+    await render().sendMessage('Hello')
+    const runId = String(gateway.sendRpc.mock.calls[0][1].idempotencyKey)
+    gateway.chat({ state: 'delta', runId, message: assistantMessage('Partial text') })
+    gateway.chat({ state: 'final', runId: 'inject-note-1', message: assistantMessage('Injected note') })
+
+    expect(render()).toMatchObject({
+      isStreaming: false,
+      streamingText: '',
+      messages: [
+        { role: 'user', content: 'Hello' },
+        { role: 'assistant', content: 'Injected note', state: 'complete', runId: 'inject-note-1' },
+      ],
+    })
+  })
+
+  it('ends the spinner when the active reply finishes after another client queues a run', async () => {
+    const render = mountChatSession()
+    await render().sendMessage('Hello')
+    const runId = String(gateway.sendRpc.mock.calls[0][1].idempotencyKey)
+    gateway.chat({ state: 'delta', runId, message: assistantMessage('Partial answer A') })
+    gateway.chat({ state: 'delta', runId: 'queued-run-b', message: assistantMessage('Queued') })
+    expect(render()).toMatchObject({ isStreaming: true, streamingText: 'Queued' })
+
+    gateway.chat({ state: 'final', runId, message: assistantMessage('Answer A') })
+
+    expect(render()).toMatchObject({
+      isStreaming: false,
+      streamingText: '',
+      messages: [
+        { role: 'user', content: 'Hello' },
+        { role: 'assistant', content: 'Answer A', state: 'complete', runId },
+      ],
+    })
+  })
 })
