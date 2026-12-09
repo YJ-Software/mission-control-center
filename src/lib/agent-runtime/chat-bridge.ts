@@ -28,6 +28,7 @@ const DEFAULT_TIMEOUT_MS = 15_000
 const APPROVAL_TIMEOUT_MS = 10 * 60_000
 const STREAM_TIMEOUT_MS = 15 * 60_000
 const RECONCILE_TIMEOUT_MS = 12 * 60_000
+const MAX_ACKNOWLEDGED_RUNS = 256
 function isPermanentRunError(err: unknown): err is Error {
   const status = (err as { status?: number } | null)?.status
   // A missing or consumed stream and a run conflict can be checked with GET.
@@ -93,6 +94,8 @@ export class HermesChatBridge {
   private seq = 0
   private activeRuns = new Map<string, RunState>()
   private unknownRuns = new Map<string, { state: RunState; identity: NonNullable<ReturnType<typeof unknownIdentity>> }>()
+  private readonly abortRequests = new Map<string, Promise<unknown>>()
+  private readonly acknowledgedRuns = new Set<string>()
   private readonly fetchImpl: typeof fetch
   private readonly approvals: HermesApprovals
 
@@ -223,13 +226,26 @@ export class HermesChatBridge {
   }
 
   private async chatAbort(params: Record<string, unknown>): Promise<unknown> {
-    // The browser only learns the runId from the first delta, so Stop pressed
-    // during a long tool call arrives with none. Fall back to this session's
-    // active run — otherwise the button silently does nothing exactly when the
-    // user most wants it.
+    // Stop can arrive before the first chat event identifies the run.
+    // Fall back to this session's active run when the browser has no runId.
     const sessionKey = String(params.sessionKey ?? '')
     const runId = String(params.runId ?? '') || this.activeRunFor(sessionKey)
     if (!runId) return { ok: false }
+    if (this.acknowledgedRuns.has(runId)) return { ok: true }
+    const pending = this.abortRequests.get(runId)
+    if (pending) return pending
+
+    // Share the request until settlement, including the Stop-to-acknowledge fallback.
+    const request = this.abortRun(runId, sessionKey)
+    this.abortRequests.set(runId, request)
+    try {
+      return await request
+    } finally {
+      this.abortRequests.delete(runId)
+    }
+  }
+
+  private async abortRun(runId: string, sessionKey: string): Promise<unknown> {
     const path = `/v1/runs/${encodeURIComponent(runId)}`
     let identity = this.unknownRuns.get(runId)?.identity
     if (!identity) {
@@ -246,8 +262,12 @@ export class HermesChatBridge {
     await this.http(`${path}/resolve-unknown`, { method: 'POST', body: JSON.stringify(identity) })
     const state = this.unknownRuns.get(runId)?.state ?? this.activeRuns.get(runId)
     this.unknownRuns.delete(runId)
+    this.acknowledgedRuns.add(runId)
+    if (this.acknowledgedRuns.size > MAX_ACKNOWLEDGED_RUNS) {
+      const oldest = this.acknowledgedRuns.values().next()
+      if (!oldest.done) this.acknowledgedRuns.delete(oldest.value)
+    }
     if (state) {
-      if (state.acknowledged) return { ok: true }
       // The pump can still hold a snapshot taken before resolve-unknown committed.
       state.acknowledged = true
       state.controller.abort()
@@ -325,7 +345,7 @@ export class HermesChatBridge {
 
   /** Consume the single upstream stream, then use run GET to recover from any disconnect. */
   async pump(runId: string, sessionKey: string): Promise<void> {
-    if (this.activeRuns.has(runId) || this.unknownRuns.has(runId)) return
+    if (this.activeRuns.has(runId) || this.unknownRuns.has(runId) || this.acknowledgedRuns.has(runId)) return
     const path = `/v1/runs/${encodeURIComponent(runId)}`
     const state: RunState = { sessionKey, text: '', controller: new AbortController() }
     this.activeRuns.set(runId, state)

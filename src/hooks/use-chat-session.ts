@@ -112,6 +112,7 @@ export function useChatSession(sessionKey: string | null) {
     setMessages([])
     setStreamingText('')
     streamingTextRef.current = ''
+    currentRunIdRef.current = null
     setIsStreaming(false)
     setUnknownRunId(null)
     setAcknowledgeError(false)
@@ -189,15 +190,19 @@ export function useChatSession(sessionKey: string | null) {
 
     const unsubscribe = addChatListener((payload: ChatEventPayload) => {
       if (payload.sessionKey !== sessionKey) return
+      const { runId, state } = payload
+      const currentRunId = currentRunIdRef.current
+      if (runId && currentRunId && runId !== currentRunId
+        && (state === 'aborted' || state === 'final' || state === 'error')) return
       chatEventGenRef.current++
 
       if (payload.state === 'unknown') {
-        setUnknownRunId(payload.runId)
+        setUnknownRunId(payload.runId ?? null)
         setAcknowledgeError(false)
         setIsStreaming(false)
       } else if (payload.state === 'delta') {
         setIsStreaming(true)
-        currentRunIdRef.current = payload.runId
+        currentRunIdRef.current = payload.runId ?? null
         const content = payload.message?.content || []
         const text = stripWrapperTags(extractText(content))
         streamingTextRef.current = text
@@ -285,6 +290,10 @@ export function useChatSession(sessionKey: string | null) {
 
       const { toolCallId, name, phase, args, result, partialResult } = payload.data
       if (!toolCallId) return
+      // A tool can start before the first text delta identifies the run.
+      if (phase === 'start' && payload.sessionKey === sessionKey && payload.runId) {
+        currentRunIdRef.current ??= payload.runId
+      }
 
       const existing = activeToolCallsRef.current.get(toolCallId)
 

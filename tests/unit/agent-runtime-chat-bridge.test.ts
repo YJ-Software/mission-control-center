@@ -342,6 +342,36 @@ describe('Hermes canonical run controls', () => {
     await expect(bridge.call('chat.history', { sessionKey: session })).resolves.toEqual({ messages: [] })
   })
 
+  it('emits one aborted frame for two overlapping acknowledgements after reconciliation', async () => {
+    let deliverFirst!: (response: Response) => void
+    let deliverSecond!: (response: Response) => void
+    const firstResponse = new Promise<Response>((resolve) => { deliverFirst = resolve })
+    const secondResponse = new Promise<Response>((resolve) => { deliverSecond = resolve })
+    const resolveUnknown = vi.fn(() => secondResponse).mockReturnValueOnce(firstResponse)
+    const { bridge, frames } = makeBridge({
+      [`${run}/events`]: () => sseResponse([]),
+      [`${run}/resolve-unknown`]: resolveUnknown,
+      [run]: () => json(canonical.unknown),
+    })
+    await bridge.pump('canonical', session)
+
+    const params = { sessionKey: session, runId: 'canonical' }
+    const firstAck = bridge.call('chat.abort', params)
+    const secondAck = bridge.call('chat.abort', params)
+    deliverFirst(json({ status: 'cancelled' }))
+    const firstResult = await firstAck
+    const history = await bridge.call('chat.history', { sessionKey: session })
+    deliverSecond(json({ status: 'cancelled' }))
+
+    expect(firstResult).toEqual({ ok: true })
+    await expect(secondAck).resolves.toEqual({ ok: true })
+    expect(history).toEqual({ messages: [] })
+    expect(chatPayloads(frames).map(({ state }) => state)).toEqual(['unknown', 'aborted'])
+    await expect(bridge.call('chat.abort', params)).resolves.toEqual({ ok: true })
+    expect(resolveUnknown).toHaveBeenCalledTimes(1)
+    expect(chatPayloads(frames).map(({ state }) => state)).toEqual(['unknown', 'aborted'])
+  })
+
   it('acknowledges an explicitly addressed run without a local pump', async () => {
     const respond = vi.fn(() => json({ outcome: 'interrupted' }))
     const { bridge, frames } = makeBridge({

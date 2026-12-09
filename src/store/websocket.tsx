@@ -15,7 +15,7 @@ interface ActivityEvent {
 }
 
 export interface ChatEventPayload {
-  runId: string
+  runId?: string
   sessionKey: string
   seq: number
   state: 'delta' | 'final' | 'error' | 'aborted' | 'unknown'
