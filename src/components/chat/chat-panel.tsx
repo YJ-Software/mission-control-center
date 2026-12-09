@@ -33,7 +33,7 @@ export function ChatPanel({
 }: ChatPanelProps) {
   const t = useTranslations('chat')
   const {
-    messages, isStreaming, streamingText, activeToolCalls,
+    messages, isStreaming, streamingText, activeToolCalls, unknownRunId, acknowledgeError,
     sendMessage, abortResponse, deleteMessage, refreshHistory, connected,
   } = useChatSession(sessionKey)
   const { sendRpc } = useWebSocket()
@@ -286,8 +286,15 @@ export function ChatPanel({
       {/* Input area */}
       <div className="w-full">
         <ChatInteractionPanel sessionKey={sessionKey} />
+        {unknownRunId && (
+          <div className="px-4 py-2 text-sm text-amber-300" role="status">
+            {t('lostExecution')}
+            {acknowledgeError && <div>{t('acknowledgeLostExecutionFailed')}</div>}
+          </div>
+        )}
         <ChatInput
           isStreaming={isStreaming}
+          hasLostExecution={Boolean(unknownRunId)}
           connected={connected}
           agentName={agentName}
           onSend={handleSend}

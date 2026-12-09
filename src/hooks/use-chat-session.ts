@@ -77,18 +77,24 @@ function summarizeOutput(output: unknown): string {
 // Hook
 // ---------------------------------------------------------------------------
 
+const MAX_ENDED_RUN_IDS = 256
+
 export function useChatSession(sessionKey: string | null) {
   const { sendRpc, addChatListener, addToolStreamListener, connected, gatewayReady } = useWebSocket()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [isStreaming, setIsStreaming] = useState(false)
+  const [unknownRunId, setUnknownRunId] = useState<string | null>(null)
+  const [acknowledgeError, setAcknowledgeError] = useState(false)
   const [streamingText, setStreamingText] = useState('')
   const currentRunIdRef = useRef<string | null>(null)
+  const endedRunIdsRef = useRef(new Set<string>())
   const streamingTextRef = useRef('')
   // Track active tool calls for the current streaming message
   const activeToolCallsRef = useRef<Map<string, ToolCall>>(new Map())
   const deletedIdsRef = useRef<Set<string>>(new Set())
   // Bumped per history request so a late response for an older request (or another session) is dropped
   const historyGenRef = useRef(0)
+  const chatEventGenRef = useRef(0)
 
   // Load deleted IDs from localStorage when sessionKey changes
   useEffect(() => {
@@ -109,14 +115,19 @@ export function useChatSession(sessionKey: string | null) {
     setMessages([])
     setStreamingText('')
     streamingTextRef.current = ''
+    currentRunIdRef.current = null
     setIsStreaming(false)
+    setUnknownRunId(null)
+    setAcknowledgeError(false)
     activeToolCallsRef.current.clear()
 
     const gen = ++historyGenRef.current
+    const eventGen = chatEventGenRef.current
     sendRpc('chat.history', { sessionKey, limit: 200 })
       .then((result: unknown) => {
         if (gen !== historyGenRef.current) return
-        const data = result as { messages?: Array<{ role: string; content: unknown; timestamp?: number; toolCallId?: string; tool_call_id?: string; idempotencyKey?: unknown; __openclaw?: { runId?: unknown; idempotencyKey?: unknown } | null }> } | null
+        const data = result as { unknownRunId?: string; messages?: Array<{ role: string; content: unknown; timestamp?: number; toolCallId?: string; tool_call_id?: string; idempotencyKey?: unknown; __openclaw?: { runId?: unknown; idempotencyKey?: unknown } | null }> } | null
+        if (data?.unknownRunId && eventGen === chatEventGenRef.current) setUnknownRunId(data.unknownRunId)
         if (Array.isArray(data?.messages)) {
           const history: ChatMessage[] = []
           for (let i = 0; i < data.messages.length; i++) {
@@ -176,16 +187,32 @@ export function useChatSession(sessionKey: string | null) {
     refreshHistory()
   }, [refreshHistory])
 
-  // Subscribe to chat events (delta/final/error/aborted)
+  // Subscribe to chat events for this session.
   useEffect(() => {
     if (!sessionKey) return
 
     const unsubscribe = addChatListener((payload: ChatEventPayload) => {
       if (payload.sessionKey !== sessionKey) return
+      const { runId, state } = payload
+      if (runId && (state === 'aborted' || state === 'final' || state === 'error')) {
+        // Queue notices and injected replies can carry a different run ID.
+        const endedRunIds = endedRunIdsRef.current
+        if (endedRunIds.has(runId)) return
+        endedRunIds.add(runId)
+        if (endedRunIds.size > MAX_ENDED_RUN_IDS) {
+          const oldest = endedRunIds.values().next()
+          if (!oldest.done) endedRunIds.delete(oldest.value)
+        }
+      }
+      chatEventGenRef.current++
 
-      if (payload.state === 'delta') {
+      if (payload.state === 'unknown') {
+        setUnknownRunId(payload.runId ?? null)
+        setAcknowledgeError(false)
+        setIsStreaming(false)
+      } else if (payload.state === 'delta') {
         setIsStreaming(true)
-        currentRunIdRef.current = payload.runId
+        currentRunIdRef.current = payload.runId ?? null
         const content = payload.message?.content || []
         const text = stripWrapperTags(extractText(content))
         streamingTextRef.current = text
@@ -235,6 +262,7 @@ export function useChatSession(sessionKey: string | null) {
         currentRunIdRef.current = null
         activeToolCallsRef.current.clear()
       } else if (payload.state === 'aborted') {
+        setUnknownRunId((id) => id === payload.runId ? null : id)
         const msgId = `abort-${payload.runId}`
         const abortedText = streamingTextRef.current
         const streamedTools = Array.from(activeToolCallsRef.current.values())
@@ -272,6 +300,10 @@ export function useChatSession(sessionKey: string | null) {
 
       const { toolCallId, name, phase, args, result, partialResult } = payload.data
       if (!toolCallId) return
+      // A tool can start before the first text delta identifies the run.
+      if (phase === 'start' && payload.sessionKey === sessionKey && payload.runId) {
+        currentRunIdRef.current ??= payload.runId
+      }
 
       const existing = activeToolCallsRef.current.get(toolCallId)
 
@@ -367,13 +399,16 @@ export function useChatSession(sessionKey: string | null) {
 
   const abortResponse = useCallback(async () => {
     if (!sessionKey) return
+    setAcknowledgeError(false)
     try {
       await sendRpc('chat.abort', {
         sessionKey,
-        runId: currentRunIdRef.current || undefined,
+        runId: unknownRunId || currentRunIdRef.current || undefined,
       })
-    } catch {}
-  }, [sessionKey, sendRpc])
+    } catch {
+      if (unknownRunId) setAcknowledgeError(true)
+    }
+  }, [sessionKey, sendRpc, unknownRunId])
 
   const deleteMessage = useCallback((id: string) => {
     if (!sessionKey) return
@@ -388,6 +423,8 @@ export function useChatSession(sessionKey: string | null) {
   return {
     messages,
     isStreaming,
+    unknownRunId,
+    acknowledgeError,
     streamingText,
     activeToolCalls,
     sendMessage,

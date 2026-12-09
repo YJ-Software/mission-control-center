@@ -193,7 +193,7 @@ export function ChatContent() {
     if (activeSessionKey) return
     if (!agents?.length) return
     const mainAgent = agents.find(a => a.id === 'main') || agents[0]
-    setActiveSessionKey(mainAgent.defaultSessionKey ?? `agent:${mainAgent.id}:main`)
+    setActiveSessionKey(current => current ?? mainAgent.defaultSessionKey ?? `agent:${mainAgent.id}:main`)
   }, [activeSessionKey, agents])
 
   // Persist session selection

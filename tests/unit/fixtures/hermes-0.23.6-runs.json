@@ -1,0 +1,24 @@
+{
+  "draining": { "error": { "code": "runtime_draining" } },
+  "prompt": {
+    "kind": "approval",
+    "prompt_id": "fixture-prompt",
+    "execution_generation": 3,
+    "choices": ["once", "session", "always", "deny"],
+    "command": "dd if=/dev/zero of=/tmp/mcc-e2e-approval-fixture bs=1 count=1 status=none",
+    "description": "Fixture approval"
+  },
+  "approvalInactive": { "error": { "code": "approval_not_pending" } },
+  "tools": [
+    { "event": "tool.started", "tool": "terminal", "tool_call_id": "call-a", "preview": "first" },
+    { "event": "tool.started", "tool": "terminal", "tool_call_id": "call-b", "preview": "second" },
+    { "event": "tool.completed", "tool": "terminal", "tool_call_id": "call-b", "error": true },
+    { "event": "tool.completed", "tool": "terminal", "tool_call_id": "call-a", "error": false }
+  ],
+  "unknown": {
+    "status": "unknown",
+    "admission_id": "fixture-admission",
+    "execution_generation": 7,
+    "pending_controls": []
+  }
+}

@@ -3,9 +3,9 @@ import { test, expect } from '@playwright/test'
 import reads from '../../unit/fixtures/hermes-0.21.5-reads.json'
 import runs from '../../unit/fixtures/hermes-0.21.5-runs.json'
 import { approvalFixture, approvalPrompt, approvalSize, manualApprovals, removeApprovalFixture, restoreApprovals, waitForHermesApi } from './approvals'
-import { hermesApi, native, requireHermes } from './target'
+import { hermesApi, native, requireHermes, submitNativeRun } from './target'
 
-type NativeEvent = { event: string; request_id?: string; delta?: string; output?: string }
+type NativeEvent = { event: string; request_id?: string; prompt_id?: string; execution_generation?: number; delta?: string; output?: string }
 
 // Additional upstream fields are allowed. Fail on a missing fixture field or a
 // changed primitive type, including explicit nulls in the controlled samples.
@@ -39,7 +39,7 @@ test('matches native health, session, usage, history, job and run fixtures', asy
       session_id: session,
     }
     const headers = { 'Idempotency-Key': session }
-    const submitted = await native<{ run_id: string }>('POST', '/v1/runs', 202, payload, headers)
+    const submitted = await submitNativeRun(payload.input, session)
     expect(submitted).toEqual(fixtureShape(runs.submitted))
     expect(submitted).toMatchObject({ status: runs.submitted.status, replayed: runs.submitted.replayed })
     runPath = `/v1/runs/${submitted.run_id}`
@@ -55,17 +55,38 @@ test('matches native health, session, usage, history, job and run fixtures', asy
     expect(await native('GET', runPath)).toMatchObject({
       status: 'completed', session_id: session, output: expect.any(String),
     })
-    expect((await hermesApi('GET', `${runPath}/events`)).status).toBe(runs.streamReopenStatus)
+    const reopened = await hermesApi<NativeEvent[]>('GET', `${runPath}/events`)
+    if (reopened.status === 200) {
+      expect(reopened.body).toContainEqual(expect.objectContaining({
+        event: 'run.completed', output: expect.stringContaining('HERMES_WIRE_SHAPE'),
+      }))
+    } else {
+      expect(reopened.status).toBe(runs.streamReopenStatus)
+    }
 
     await native('PATCH', sessionPath, 200, { title })
     const sessions = await native<{ data: { id: string }[] }>('GET', '/api/sessions?limit=200&offset=0')
     expect(sessions).toEqual(fixtureShape({ ...reads.sessions, data: [] }))
     expect(sessions.data.find(row => row.id === session)).toEqual(fixtureShape(reads.sessions.data[0]))
 
-    const messages = await native('GET', `${sessionPath}/messages?order=latest&limit=2`)
-    expect(messages).toEqual(fixtureShape(reads.historyLatest))
-    expect(messages).toMatchObject({ session_id: session, pagination: reads.historyLatest.pagination })
+    const messages = await native<{ data: { role: string; content: string | null; timestamp: number }[] }>(
+      'GET', `${sessionPath}/messages?order=latest&limit=2`,
+    )
     const allMessages = await native('GET', `${sessionPath}/messages`)
+    if (messages.data.some(row => row.role === 'session_meta')) {
+      // The canonical transcript can place a metadata row after the final reply.
+      expect(messages).toMatchObject({
+        object: 'list',
+        data: expect.arrayContaining([
+          expect.objectContaining({ role: 'assistant', content: expect.stringContaining('HERMES_WIRE_SHAPE') }),
+          expect.objectContaining({ role: 'session_meta', content: null, timestamp: expect.any(Number) }),
+        ]),
+      })
+      expect(allMessages).toEqual(expect.objectContaining({ data: fixtureShape(reads.historyLatest.data) }))
+    } else {
+      expect(messages).toEqual(fixtureShape(reads.historyLatest))
+    }
+    expect(messages).toMatchObject({ session_id: session, pagination: reads.historyLatest.pagination })
     expect(allMessages).toEqual(expect.objectContaining({ pagination: fixtureShape(reads.historyDefaultPagination) }))
 
     const { job } = await native<{ job: { id: string } }>('POST', '/api/jobs', 200, {
@@ -92,9 +113,7 @@ test('matches native manual approval and inactive approval fixtures', async () =
   let runPath: string | undefined
   try {
     await waitForHermesApi()
-    const submitted = await native<{ run_id: string }>('POST', '/v1/runs', 202, {
-      input: approvalPrompt(fixture), session_id: session,
-    })
+    const submitted = await submitNativeRun(approvalPrompt(fixture), session)
     runPath = `/v1/runs/${submitted.run_id}`
     const { status, body } = await hermesApi<{
       events: NativeEvent[]
@@ -102,16 +121,31 @@ test('matches native manual approval and inactive approval fixtures', async () =
     }>('GET', `${runPath}/events`, undefined, {}, 'deny')
     expect(status).toBe(200)
     const approval = body.events.find(event => event.event === runs.approvalRequest.event)
-    expect(approval).toEqual(fixtureShape(runs.approvalRequest))
-    expect(approval).toMatchObject({ choices: runs.approvalRequest.choices })
+    expect(approval).toBeDefined()
     expect(body.control.waiting).toMatchObject(runs.waiting)
     expect(body.control.status).toBe(200)
-    expect(body.control.body).toMatchObject(runs.approvalResponse)
     expect(body.events.find(event => event.event === runs.terminal.event)).toEqual(fixtureShape(runs.terminal))
-    const inactive = await native('POST', `${runPath}/approval`, runs.approvalInactive.status, {
-      choice: 'deny', request_id: approval!.request_id,
-    })
-    expect(inactive).toMatchObject(runs.approvalInactive.body)
+    if (approval!.prompt_id) {
+      expect(approval).toMatchObject({
+        kind: 'approval', execution_generation: expect.any(Number), choices: expect.arrayContaining(['once', 'deny']),
+      })
+      expect(body.control.waiting).toMatchObject({ pending_controls: expect.arrayContaining([
+        expect.objectContaining({ prompt_id: approval!.prompt_id, execution_generation: approval!.execution_generation }),
+      ]) })
+      expect(body.control.body).toMatchObject({ run_id: submitted.run_id })
+      const inactive = await native<{ error: { code: string } }>('POST', `${runPath}/approval`, 409, {
+        choice: 'deny', request_id: approval!.prompt_id, execution_generation: approval!.execution_generation,
+      })
+      expect(['approval_not_pending', 'stale_generation']).toContain(inactive.error.code)
+    } else {
+      expect(approval).toEqual(fixtureShape(runs.approvalRequest))
+      expect(approval).toMatchObject({ choices: runs.approvalRequest.choices })
+      expect(body.control.body).toMatchObject(runs.approvalResponse)
+      const inactive = await native('POST', `${runPath}/approval`, runs.approvalInactive.status, {
+        choice: 'deny', request_id: approval!.request_id,
+      })
+      expect(inactive).toMatchObject(runs.approvalInactive.body)
+    }
     expect(await approvalSize(fixture)).toBe(0)
   } finally {
     try {

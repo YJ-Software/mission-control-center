@@ -12,6 +12,7 @@ import { ChatSlashMenu, getDefaultSlashCommands } from './chat-slash-menu'
 
 interface ChatInputProps {
   isStreaming: boolean
+  hasLostExecution: boolean
   connected: boolean
   agentName?: string
   onSend: (text: string, attachments?: ChatAttachment[]) => void
@@ -23,6 +24,7 @@ interface ChatInputProps {
 
 export function ChatInput({
   isStreaming,
+  hasLostExecution,
   connected,
   agentName,
   onSend,
@@ -73,7 +75,7 @@ export function ChatInput({
   const handleSend = useCallback(() => {
     const text = input.trim()
     const hasAttachments = attachments.length > 0
-    if (isStreaming) return
+    if (isStreaming || hasLostExecution) return
     if (!text && !hasAttachments) return
 
     // Check for slash command (only when no attachments are queued)
@@ -100,7 +102,7 @@ export function ChatInput({
     setAttachments([])
     resetHistory()
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
-  }, [input, isStreaming, attachments, slashCommands, onSlashCommand, onSend, push, resetHistory])
+  }, [input, isStreaming, hasLostExecution, attachments, slashCommands, onSlashCommand, onSend, push, resetHistory])
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -270,12 +272,12 @@ export function ChatInput({
               <Download className="w-4 h-4" />
             </button>
 
-            {isStreaming ? (
+            {isStreaming || hasLostExecution ? (
               <button
                 onClick={onAbort}
                 className="p-2 rounded-lg text-red-400 hover:text-red-300 transition-colors"
                 style={{ background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.2)' }}
-                title={t('abort')}
+                title={t(hasLostExecution ? 'acknowledgeLostExecution' : 'abort')}
               >
                 <Square className="w-4 h-4" />
               </button>
