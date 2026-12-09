@@ -187,6 +187,43 @@ describe('Hermes selection, provisioning and health', () => {
     await expect(getHermesVersion()).resolves.toBe('0.21.4')
   })
 
+  it('reads the packaged base version from the install stamp while the gateway is down', async () => {
+    const install = join(state.home, 'hermes-package')
+    mkdirSync(install)
+    writeFileSync(join(install, 'install-stamp.json'), JSON.stringify({
+      source: 'build', commit: 'a6d60eda2aa6d0bf59189a79647ca8e35600a141',
+      updateMechanism: 'external', payload: 'full', baseVersion: '0.23.6', displayVersion: '0.23.6+2',
+    }))
+    vi.stubEnv('HERMES_INSTALL_ROOT', install)
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    await expect(getHermesVersion()).resolves.toBe('0.23.6')
+    expect(processMocks.execFile).not.toHaveBeenCalled()
+  })
+
+  it('uses the exact Git release tag after rejecting a stale source stamp and caches concurrent probes', async () => {
+    const install = join(state.home, 'hermes-source')
+    mkdirSync(join(install, 'hermes_cli'), { recursive: true })
+    writeFileSync(join(install, '.git'), 'gitdir: /fixtures/worktrees/hermes\n')
+    writeFileSync(join(install, 'hermes_cli', '__init__.py'), 'def __getattr__(name): ...\n')
+    writeFileSync(join(install, 'install-stamp.json'), JSON.stringify({
+      source: 'git', commit: 'aabb', updateMechanism: 'self', baseVersion: '0.23.5',
+    }))
+    vi.stubEnv('HERMES_INSTALL_DIR', install)
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    processMocks.execFile.mockImplementationOnce((file, args, options, done) => {
+      expect([file, ...args]).toEqual(['git', 'rev-parse', 'HEAD'])
+      expect(options).toMatchObject({ cwd: install, timeout: 750 })
+      done(null, 'a6d60eda2aa6d0bf59189a79647ca8e35600a141\n')
+    }).mockImplementationOnce((file, args, options, done) => {
+      expect([file, ...args]).toEqual(['git', 'tag', '--points-at', 'HEAD', '--sort=-version:refname', '--list', 'v[0-9]*'])
+      expect(options).toMatchObject({ cwd: install, timeout: 750 })
+      done(null, 'v2026.12.1\nv0.23.7-beta.1\nv0.23.6\n')
+    })
+    await expect(Promise.all([getHermesVersion(), getHermesVersion()])).resolves.toEqual(['0.23.6', '0.23.6'])
+    await expect(getHermesVersion()).resolves.toBe('0.23.6')
+    expect(processMocks.execFile).toHaveBeenCalledTimes(2)
+  })
+
   it('bounds readiness and does not accept a successful response with the wrong authenticated endpoint status', async () => {
     writeFileSync(dotenv, `API_SERVER_KEY=${fixtureKey}\n`)
     const fetchMock = vi.fn(async (url: string) => url.endsWith('/detailed') ? new Response(null, { status: 401 }) : Response.json(native.health))

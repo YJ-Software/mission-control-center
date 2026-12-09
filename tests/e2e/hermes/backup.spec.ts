@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import { test, expect } from '../fixtures/login'
 import { sendChatTurnOnCurrentPage } from '../utils/chat-turn'
-import { expectJobSuccess, hermesApi, native, onHermes, requireHermes, unitPid } from './target'
+import { expectJobSuccess, hermesApi, native, onHermes, requireHermes, submitNativeRun, unitPid } from './target'
 
 test.beforeEach(async ({ request, baseURL }) => requireHermes(request, baseURL))
 
@@ -23,9 +23,7 @@ test('creates a native archive and restores Hermes and MCC state', async ({ logg
   let restoreStarted = false
 
   try {
-    const seed = await native<{ run_id: string }>('POST', '/v1/runs', 202, {
-      input: `Reply with the following text and nothing else: ${marker}`, session_id: sessionId,
-    })
+    const seed = await submitNativeRun(`Reply with the following text and nothing else: ${marker}`, sessionId)
     const events = await native<{ event: string; output?: string }[]>('GET', `/v1/runs/${seed.run_id}/events`)
     expect(events.find(event => event.event === 'run.completed')?.output).toContain(marker)
     await native('PATCH', sessionPath, 200, { title: marker })

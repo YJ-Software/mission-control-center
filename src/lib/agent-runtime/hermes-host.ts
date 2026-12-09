@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { constants, accessSync, realpathSync, statSync } from 'node:fs'
+import { constants, accessSync, existsSync, realpathSync, statSync } from 'node:fs'
 import { delimiter, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { load as loadYaml } from 'js-yaml'
@@ -8,9 +8,9 @@ import { ensureHermesDotenvKey, hermesBaseUrl, hermesHome, readOptionalFile, res
 
 const unit = capabilitiesFor('hermes').service.userUnit
 
-function command(file: string, args: string[], timeout: number, label: string): Promise<string> {
+function command(file: string, args: string[], timeout: number, label: string, cwd?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { env: { ...process.env, HERMES_HOME: hermesHome() }, timeout }, (err, stdout) => {
+    execFile(file, args, { env: { ...process.env, HERMES_HOME: hermesHome() }, timeout, ...(cwd ? { cwd } : {}) }, (err, stdout) => {
       if (err) reject(new Error(`${label} failed (${err.code ?? err.signal ?? 'unknown error'})`))
       else resolve(String(stdout))
     })
@@ -55,21 +55,67 @@ export async function runHermesCli(args: string[], timeout: number): Promise<voi
   await command(binary, args, timeout, `Hermes ${args[0]}`)
 }
 
-function installedHermesVersion(): string | null {
-  const binary = findHermesBinary()
-  const roots = [process.env.HERMES_INSTALL_DIR]
+const stableVersion = /^\d{1,3}\.\d+\.\d+$/
+const versionCacheMs = 30_000
+let versionCache: { key: string; until: number; version: Promise<string | null> } | undefined
+
+async function versionGit(root: string, args: string[]): Promise<string> {
+  return command('git', args, 750, 'Hermes version lookup', root).catch(() => '')
+}
+
+function readVersionFile(path: string): string | undefined {
   try {
-    if (binary) roots.push(join(dirname(realpathSync(binary)), '..', '..'))
+    const stat = statSync(path)
+    if (stat.isFile() && stat.size <= 64 * 1024) return readOptionalFile(path)
+  } catch { /* optional install metadata */ }
+}
+
+async function versionFromStamp(root: string): Promise<string | undefined> {
+  try {
+    const source = readVersionFile(join(root, 'install-stamp.json'))
+    if (!source) return
+    const stamp = JSON.parse(source.replace(/^\uFEFF/, ''))
+    if (typeof stamp?.commit !== 'string' || !/^[\da-f]+$/i.test(stamp.commit) || /^0+$/.test(stamp.commit)
+      || !['self', 'app-installer', 'electron-updater', 'external', 'microsoft-store'].includes(stamp.updateMechanism)
+      || stamp.payload === 'light' || typeof stamp.baseVersion !== 'string' || !stableVersion.test(stamp.baseVersion)) return
+    if (stamp.source === 'git' && existsSync(join(root, '.git'))) {
+      const head = (await versionGit(root, ['rev-parse', 'HEAD'])).trim()
+      if (head && head !== stamp.commit) return
+    }
+    return stamp.baseVersion
+  } catch { /* invalid or absent provenance */ }
+}
+
+async function readInstalledHermesVersion(): Promise<string | null> {
+  const binary = findHermesBinary()
+  let binaryRoot: string | undefined
+  try {
+    if (binary) binaryRoot = join(dirname(realpathSync(binary)), '..', '..')
   } catch { /* CLI could have been replaced during detection */ }
+  const roots = new Set([process.env.HERMES_INSTALL_ROOT, process.env.HERMES_INSTALL_DIR, binaryRoot,
+    '/opt/hermes', join(hermesHome(), 'hermes-agent')])
   for (const root of roots) {
     if (!root) continue
-    try {
-      const metadata = readOptionalFile(join(root, 'hermes_cli', '__init__.py'))
-      const version = metadata?.match(/^__version__\s*=\s*["']([^"']+)["']/m)?.[1]
-      if (version) return version
-    } catch { /* report version as unknown when metadata cannot be read */ }
+    const stamp = await versionFromStamp(root)
+    if (stamp) return stamp
+    const metadata = readVersionFile(join(root, 'hermes_cli', '__init__.py'))
+    const legacy = metadata?.match(/^__version__\s*=\s*["']([^"']+)["']/m)?.[1]
+    if (legacy) return legacy
+    if (!metadata || !existsSync(join(root, '.git'))) continue
+    const tags = await versionGit(root, ['tag', '--points-at', 'HEAD', '--sort=-version:refname', '--list', 'v[0-9]*'])
+    const tag = tags.split(/\s+/).find(tag => tag.startsWith('v') && stableVersion.test(tag.slice(1)))
+    if (tag) return tag.slice(1)
   }
   return null
+}
+
+function installedHermesVersion(): Promise<string | null> {
+  const key = JSON.stringify([process.env.HERMES_INSTALL_ROOT, process.env.HERMES_INSTALL_DIR, process.env.HERMES_BIN,
+    process.env.PATH, hermesHome()])
+  if (versionCache?.key !== key || Date.now() >= versionCache.until) {
+    versionCache = { key, until: Date.now() + versionCacheMs, version: readInstalledHermesVersion() }
+  }
+  return versionCache.version
 }
 
 function healthRequest(path: string, timeoutMs: number, apiKey?: string) {
@@ -92,6 +138,7 @@ export async function getHermesVersion(): Promise<string | null> {
   return installedHermesVersion()
 }
 
+/** Wait for the HTTP listener. Turn admission is checked on chat submission. */
 export async function waitForHermesHealth({ detailed = false, timeoutMs = 30_000 } = {}): Promise<void> {
   const deadline = Date.now() + timeoutMs
   const apiKey = detailed ? resolveHermesConfig().apiKey : undefined

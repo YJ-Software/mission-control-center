@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react'
 import { useTranslations } from 'next-intl'
 import { isGatewayReady, parseGatewayStatusFrame, type GatewayLinkStatus } from '@/lib/gateway/link-status'
+import { HERMES_ADMISSION_TIMEOUT_MS } from '@/lib/agent-runtime/hermes-contract'
 
 interface ActivityEvent {
   id: string
@@ -17,7 +18,7 @@ export interface ChatEventPayload {
   runId: string
   sessionKey: string
   seq: number
-  state: 'delta' | 'final' | 'error' | 'aborted'
+  state: 'delta' | 'final' | 'error' | 'aborted' | 'unknown'
   message?: {
     role: 'assistant' | 'user'
     content: Array<{ type: string; text: string; name?: string; input?: unknown; id?: string }>
@@ -254,6 +255,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
     }
   }, [])
 
+  const runtime = gatewayStatus?.runtime
   const sendRpc = useCallback((method: string, params?: Record<string, unknown>): Promise<unknown> => {
     return new Promise((resolve, reject) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
@@ -264,11 +266,11 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
       const timer = setTimeout(() => {
         pendingRpcsRef.current.delete(id)
         reject(new Error(`RPC timeout: ${method}`))
-      }, 30_000)
+      }, runtime === 'hermes' && method === 'chat.send' ? HERMES_ADMISSION_TIMEOUT_MS + 5_000 : 30_000)
       pendingRpcsRef.current.set(id, { resolve, reject, timer })
       wsRef.current!.send(JSON.stringify({ type: 'req', id, method, params }))
     })
-  }, [])
+  }, [runtime])
 
   const addChatListener = useCallback((callback: ChatListener): (() => void) => {
     chatListenersRef.current.add(callback)

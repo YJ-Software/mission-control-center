@@ -29,7 +29,10 @@ with call(method, path, data) as response:
                 run_path = path.removesuffix('/events')
                 with call('GET', run_path) as waiting:
                     state = json.load(waiting)
-                with call('POST', run_path + '/approval', {'choice': approval, 'request_id': event['request_id']}) as answer:
+                answer_body = {'choice': approval, 'request_id': event.get('prompt_id') or event['request_id']}
+                if 'execution_generation' in event:
+                    answer_body['execution_generation'] = event['execution_generation']
+                with call('POST', run_path + '/approval', answer_body) as answer:
                     control = {'waiting': state, 'status': answer.status, 'body': json.load(answer)}
         body = {'events': events, 'control': control} if approval else events
     else:
@@ -84,6 +87,18 @@ export function hermesApi<T>(method: string, path: string, data?: unknown, heade
 export async function native<T>(method: string, path: string, status = 200, data?: unknown, headers = {}) {
   const response = await hermesApi<T>(method, path, data, headers)
   expect(response.status, `${method} ${path}`).toBe(status)
+  return response.body
+}
+
+export async function submitNativeRun(input: string, session: string) {
+  const data = { input, session_id: session }
+  const headers = { 'Idempotency-Key': session }
+  let response!: { status: number; body: { run_id: string; error?: { code: string } } }
+  await expect.poll(async () => {
+    response = await hermesApi<typeof response.body>('POST', '/v1/runs', data, headers)
+    return response.status === 503 && response.body.error?.code === 'runtime_draining'
+  }, { timeout: 60_000, intervals: [1_000, 2_000, 4_000] }).toBe(false)
+  expect(response.status, 'POST /v1/runs').toBe(202)
   return response.body
 }
 

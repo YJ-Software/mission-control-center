@@ -1,8 +1,10 @@
 /** Translate native Hermes REST and SSE into the browser's existing Gateway protocol. */
 import { setTimeout as delay } from 'node:timers/promises'
+import { randomUUID } from 'node:crypto'
 import type { ApprovalDecision } from '../openclaw/interactions'
 import { HermesApprovals } from './hermes-approvals'
 import type { HermesRuntime } from './hermes'
+import { HERMES_ADMISSION_TIMEOUT_MS } from './hermes-contract'
 
 export type Frame = Record<string, unknown>
 export type EmitFrame = (frame: Frame) => void
@@ -18,6 +20,7 @@ export interface ChatBridgeOptions {
   reconcileTimeoutMs?: number
   pollIntervalMs?: number
   approvalTimeoutMs?: number
+  admissionTimeoutMs?: number
   fetchImpl?: typeof fetch
 }
 
@@ -32,8 +35,28 @@ function isPermanentRunError(err: unknown): err is Error {
     && ![404, 408, 409, 429].includes(status)
 }
 
-const TERMINAL_RUN_STATES = new Set(['completed', 'failed', 'cancelled'])
+const TERMINAL_RUN_STATES = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
 const ACTIVE_RUN_STATES = new Set(['queued', 'running', 'stopping', 'waiting_for_approval'])
+
+class HermesHttpError extends Error {
+  constructor(readonly status: number, path: string, readonly code?: string, readonly retryAfter?: string | null) {
+    const authError = status === 401 || status === 403 ? ' authentication failed' : ''
+    super(`Hermes${authError}: HTTP ${status} (${path})`)
+  }
+}
+
+function retryAfterMs(header?: string | null): number {
+  if (!header) return 0
+  if (/^\d+$/.test(header)) return Number(header) * 1_000
+  const date = Date.parse(header)
+  return Number.isNaN(date) ? 0 : Math.max(0, date - Date.now())
+}
+
+function unknownIdentity(run: Record<string, unknown>) {
+  if (run.status !== 'unknown' || typeof run.admission_id !== 'string' || !run.admission_id
+    || typeof run.execution_generation !== 'number' || !Number.isSafeInteger(run.execution_generation)) return
+  return { admission_id: run.admission_id, execution_generation: run.execution_generation }
+}
 
 interface RunState {
   text: string
@@ -68,6 +91,7 @@ export class HermesChatBridge {
   private seq = 0
   /** run_id -> session key, so stream frames can be addressed to the right chat. */
   private runSessions = new Map<string, string>()
+  private unknownRuns = new Map<string, { sessionKey: string; state: RunState; identity: NonNullable<ReturnType<typeof unknownIdentity>> }>()
   private readonly fetchImpl: typeof fetch
   private readonly approvals: HermesApprovals
 
@@ -76,11 +100,19 @@ export class HermesChatBridge {
     this.approvals = new HermesApprovals({
       timeoutMs: opts.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS,
       emit: (event, payload) => opts.emit({ type: 'event', event, payload }),
-      respond: async (runId, requestId, choice) => {
-        await this.http(`/v1/runs/${encodeURIComponent(runId)}/approval`, {
-          method: 'POST',
-          body: JSON.stringify({ choice, request_id: requestId }),
-        })
+      respond: async (runId, body) => {
+        try {
+          await this.http(`/v1/runs/${encodeURIComponent(runId)}/approval`, {
+            method: 'POST',
+            body: JSON.stringify(body),
+          })
+          return true
+        } catch (err) {
+          if (err instanceof HermesHttpError && err.status === 409
+            && (err.code === 'approval_not_pending' || err.code === 'approval_not_active'
+              || (err.code === 'stale_generation' && body.execution_generation !== undefined))) return false
+          throw err
+        }
       },
     })
   }
@@ -131,16 +163,14 @@ export class HermesChatBridge {
       },
     })
     if (!res.ok) {
-      const authError = res.status === 401 || res.status === 403 ? ' authentication failed' : ''
-      const err = new Error(`Hermes${authError}: HTTP ${res.status} (${path})`) as Error & { status: number; approvalInactive?: boolean }
-      err.status = res.status
-      if (res.status === 409 && path.endsWith('/approval')) {
+      let code: string | undefined
+      if (res.status === 409 || res.status === 503) {
         const body = await res.json().catch(() => null) as { code?: string; error?: { code?: string } } | null
-        err.approvalInactive = (body?.error?.code ?? body?.code) === 'approval_not_active'
+        code = body?.error?.code ?? body?.code
       } else {
         void res.body?.cancel().catch(() => {})
       }
-      throw err
+      throw new HermesHttpError(res.status, path, code, res.headers.get('Retry-After'))
     }
     return res
   }
@@ -174,15 +204,19 @@ export class HermesChatBridge {
     const key = String(params.sessionKey ?? '')
     if (!key) return { messages: [] }
     const limit = typeof params.limit === 'number' ? params.limit : 200
+    const withUnknown = (messages: unknown[]) => {
+      const unknownRunId = [...this.unknownRuns].find(([, run]) => run.sessionKey === key)?.[0]
+      return { messages, ...(unknownRunId ? { unknownRunId } : {}) }
+    }
     // A session that does not exist yet is an empty transcript (the chat panel
     // opens on a key before the first turn creates it) — but ONLY a 404 means
     // that. Swallowing every error would render a dead backend as "no messages",
     // the same failure the cron contract exists to prevent.
     try {
       const messages = await this.opts.runtime.getHistory(key, { limit })
-      return { messages }
+      return withUnknown(messages)
     } catch (err) {
-      if ((err as { status?: number }).status === 404) return { messages: [] }
+      if ((err as { status?: number }).status === 404) return withUnknown([])
       throw err
     }
   }
@@ -195,12 +229,33 @@ export class HermesChatBridge {
     const sessionKey = String(params.sessionKey ?? '')
     const runId = String(params.runId ?? '') || this.activeRunFor(sessionKey)
     if (!runId) return { ok: false }
-    await this.http(`/v1/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST', body: '{}' })
+    const path = `/v1/runs/${encodeURIComponent(runId)}`
+    let identity = this.unknownRuns.get(runId)?.identity
+    if (!identity) {
+      try {
+        await this.http(`${path}/stop`, { method: 'POST', body: '{}' })
+        return { ok: true }
+      } catch (err) {
+        if (!(err instanceof HermesHttpError) || err.status !== 409 || err.code !== 'unknown_execution') throw err
+        const res = await this.http(path)
+        identity = unknownIdentity(await res.json() as Record<string, unknown>)
+        if (!identity) throw err
+      }
+    }
+    await this.http(`${path}/resolve-unknown`, { method: 'POST', body: JSON.stringify(identity) })
+    const unknown = this.unknownRuns.get(runId)
+    if (unknown) {
+      this.unknownRuns.delete(runId)
+      this.emitTerminal(runId, unknown.sessionKey, 'cancelled', {}, unknown.state)
+    }
     return { ok: true }
   }
 
   /** Newest still-running run for a session, if any. */
   private activeRunFor(sessionKey: string): string {
+    for (const [runId, run] of this.unknownRuns) {
+      if (run.sessionKey === sessionKey) return runId
+    }
     for (const [runId, key] of [...this.runSessions].reverse()) {
       if (key === sessionKey) return runId
     }
@@ -220,11 +275,10 @@ export class HermesChatBridge {
     if (Array.isArray(params.attachments) && params.attachments.length > 0) {
       throw new UnsupportedOnHermes('chat.send attachments')
     }
-    const res = await this.http('/v1/runs', {
+    const res = await this.submitRun({
       method: 'POST',
-      ...(typeof params.idempotencyKey === 'string' && params.idempotencyKey
-        ? { headers: { 'Idempotency-Key': params.idempotencyKey } }
-        : {}),
+      headers: { 'Idempotency-Key': typeof params.idempotencyKey === 'string' && params.idempotencyKey
+        ? params.idempotencyKey : randomUUID() },
       body: JSON.stringify({ input: message, ...(sessionKey ? { session_id: sessionKey } : {}) }),
     })
     const body = (await res.json()) as { run_id?: string }
@@ -235,17 +289,42 @@ export class HermesChatBridge {
     return { ok: true, runId }
   }
 
+  private async submitRun(init: RequestInit): Promise<Response> {
+    const budget = this.opts.admissionTimeoutMs ?? HERMES_ADMISSION_TIMEOUT_MS
+    const deadline = performance.now() + budget
+    const deadlineSignal = AbortSignal.timeout(budget)
+    let backoff = 250
+    let draining = false
+    while (performance.now() < deadline && !deadlineSignal.aborted) {
+      try {
+        return await this.http('/v1/runs', {
+          ...init,
+          signal: AbortSignal.any([deadlineSignal, AbortSignal.timeout(this.opts.timeoutMs ?? DEFAULT_TIMEOUT_MS)]),
+        })
+      } catch (err) {
+        if (draining && deadlineSignal.aborted) break
+        if (!(err instanceof HermesHttpError) || err.status !== 503 || err.code !== 'runtime_draining') throw err
+        draining = true
+        const wait = Math.max(backoff, retryAfterMs(err.retryAfter))
+        if (wait >= deadline - performance.now()) break
+        await delay(wait)
+        backoff = Math.min(4_000, backoff * 2)
+      }
+    }
+    throw new Error(`Hermes is still recovering (runtime_draining). Chat admission was unavailable within ${budget / 1_000}s.`)
+  }
+
   private emitChat(payload: Record<string, unknown>): void {
     this.opts.emit({ type: 'event', event: 'chat', payload })
   }
 
   /** Consume the single upstream stream, then use run GET to recover from any disconnect. */
   async pump(runId: string, sessionKey: string): Promise<void> {
-    if (this.runSessions.has(runId)) return
+    if (this.runSessions.has(runId) || this.unknownRuns.has(runId)) return
     const path = `/v1/runs/${encodeURIComponent(runId)}`
     const state: RunState = { text: '', controller: new AbortController() }
     this.runSessions.set(runId, sessionKey)
-    const tools = new Map<string, string[]>()
+    const legacyTools = new Map<string, string[]>()
     try {
       try {
         const signal = AbortSignal.any([
@@ -258,17 +337,13 @@ export class HermesChatBridge {
             state.text += String(evt.delta ?? '')
             this.emitChat(this.chatPayload(runId, sessionKey, 'delta', this.withNotice(state)))
           } else if (evt.event === 'tool.started' || evt.event === 'tool.completed') {
-            this.emitTool(runId, sessionKey, evt, tools)
+            this.emitTool(runId, sessionKey, evt, legacyTools)
           } else if (evt.event === 'approval.request') {
-            this.approvals.request(runId, sessionKey, evt, (accepted) => {
-              state.notice = accepted
-                ? 'Hermes 審核逾時，已自動拒絕。'
-                : 'Hermes 審核逾時，無法送出拒絕，正在停止執行。'
-              this.emitChat(this.chatPayload(runId, sessionKey, 'delta', this.withNotice(state)))
-              if (!accepted) state.controller.abort()
-            })
+            this.approvals.request(runId, sessionKey, evt, this.approvalTimeout(runId, sessionKey, state))
           } else if (evt.event === 'approval.responded') {
             this.approvals.responded(runId, evt.request_id)
+          } else if (evt.event === 'approval.settled') {
+            this.approvals.settled(runId, evt)
           } else if (typeof evt.event === 'string' && evt.event.startsWith('run.')) {
             const status = evt.event.slice(4)
             if (TERMINAL_RUN_STATES.has(status)) {
@@ -295,17 +370,27 @@ export class HermesChatBridge {
     return [state.notice, text].filter(Boolean).join('\n\n')
   }
 
+  private approvalTimeout(runId: string, sessionKey: string, state: RunState) {
+    return (accepted: boolean) => {
+      state.notice = accepted
+        ? 'Hermes 審核逾時，已自動拒絕。'
+        : 'Hermes 審核逾時，無法送出拒絕，正在停止執行。'
+      this.emitChat(this.chatPayload(runId, sessionKey, 'delta', this.withNotice(state)))
+      if (!accepted) state.controller.abort()
+    }
+  }
+
   private emitTool(runId: string, sessionKey: string, evt: Record<string, unknown>, tools: Map<string, string[]>): void {
     const name = String(evt.tool ?? 'tool')
     const pending = tools.get(name) ?? []
     const started = evt.event === 'tool.started'
-    // Hermes supplies no call ID. Pair with the oldest unmatched start for this name.
-    const toolCallId = started ? `${runId}:tool:${++this.seq}` : pending.shift()
+    const nativeId = typeof evt.tool_call_id === 'string' && evt.tool_call_id
+    const toolCallId = nativeId || (started ? `${runId}:tool:${++this.seq}` : pending.shift())
     if (!toolCallId) return
-    if (started) {
+    if (!nativeId && started) {
       pending.push(toolCallId)
       tools.set(name, pending)
-    } else if (!pending.length) {
+    } else if (!nativeId && !pending.length) {
       tools.delete(name)
     }
     this.emitChat({
@@ -320,7 +405,7 @@ export class HermesChatBridge {
   private emitTerminal(runId: string, sessionKey: string, status: string, run: Record<string, unknown>, state: RunState): void {
     if (status === 'completed') {
       this.emitChat(this.chatPayload(runId, sessionKey, 'final', this.withNotice(state, String(run.output ?? state.text))))
-    } else if (status === 'cancelled') {
+    } else if (status === 'cancelled' || status === 'interrupted') {
       this.emitChat(this.chatPayload(runId, sessionKey, 'aborted', this.withNotice(state)))
     } else if (status === 'failed') {
       this.emitError(runId, sessionKey, this.withNotice(state, String(run.error ?? 'Hermes run failed')))
@@ -345,10 +430,19 @@ export class HermesChatBridge {
         const status = String(run.status ?? '')
         lastStatus = status
         consecutiveFailures = 0
+        const identity = unknownIdentity(run)
+        if (identity) {
+          this.unknownRuns.set(runId, { sessionKey, state, identity })
+          this.emitChat(this.chatPayload(runId, sessionKey, 'unknown', this.withNotice(state)))
+          return
+        }
         if (TERMINAL_RUN_STATES.has(status)) {
           await this.approvals.waitForExpiry(runId)
           this.emitTerminal(runId, sessionKey, status, run, state)
           return
+        }
+        if (Array.isArray(run.pending_controls)) {
+          this.approvals.recover(runId, sessionKey, run.pending_controls, this.approvalTimeout(runId, sessionKey, state))
         }
         if (status === 'waiting_for_approval' && !this.approvals.hasPending(runId)) {
           // Run GET has no request ID. A missed prompt can only be stopped.

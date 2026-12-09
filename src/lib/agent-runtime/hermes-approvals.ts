@@ -6,23 +6,25 @@ interface Approval {
   id: string
   runId: string
   requestId: string
+  generation?: number
   sourceSessionKey: string
   createdAtMs: number
   expiresAtMs: number
   presentation: { commandText?: string; warningText?: string; allowedDecisions: ApprovalDecision[] }
   timer: ReturnType<typeof setTimeout>
-  response?: Promise<void>
+  response?: Promise<boolean>
   expiring?: boolean
 }
 
 export class HermesApprovals {
   private pending = new Map<string, Approval>()
   private expirations = new Map<string, Set<Promise<void>>>()
+  private settledControls = new Map<string, Set<string>>()
 
   constructor(private readonly opts: {
     timeoutMs: number
     emit: (event: string, payload: unknown) => void
-    respond: (runId: string, requestId: string, choice: string) => Promise<void>
+    respond: (runId: string, body: { request_id: string; execution_generation?: number; choice: string }) => Promise<boolean>
   }) {}
 
   list() {
@@ -32,10 +34,12 @@ export class HermesApprovals {
   }
 
   request(runId: string, sessionKey: string, event: Record<string, unknown>, onTimeout: (accepted: boolean) => void) {
-    const requestId = event.request_id
+    const generation = event.execution_generation
+    const canonical = typeof event.prompt_id === 'string' && typeof generation === 'number' && Number.isSafeInteger(generation)
+    const requestId = canonical ? event.prompt_id : event.request_id
     if (typeof requestId !== 'string' || !requestId) return
-    const id = JSON.stringify([runId, requestId])
-    if (this.pending.has(id)) return
+    const id = JSON.stringify(canonical ? [runId, requestId, generation] : [runId, requestId])
+    if (this.pending.has(id) || this.settledControls.get(runId)?.has(id)) return
 
     const offered = Array.isArray(event.choices) ? event.choices : ['once', 'always', 'deny']
     const allowedDecisions: ApprovalDecision[] = ['deny']
@@ -58,7 +62,10 @@ export class HermesApprovals {
       this.expirations.set(runId, expirations)
     }, this.opts.timeoutMs)
     timer.unref?.()
-    this.pending.set(id, { id, runId, requestId, sourceSessionKey: sessionKey, createdAtMs, expiresAtMs, presentation, timer })
+    this.pending.set(id, {
+      id, runId, requestId, generation: canonical ? generation : undefined,
+      sourceSessionKey: sessionKey, createdAtMs, expiresAtMs, presentation, timer,
+    })
     this.opts.emit('exec.approval.requested', { id, sourceSessionKey: sessionKey, createdAtMs, expiresAtMs, presentation })
   }
 
@@ -67,23 +74,24 @@ export class HermesApprovals {
     if (!approval || approval.expiring || Date.now() >= approval.expiresAtMs) throw new Error('Hermes approval is no longer pending')
     if (!approval.presentation.allowedDecisions.includes(decision)) throw new Error('Unsupported Hermes approval decision')
     if (approval.response) throw new Error('Hermes approval is already being resolved')
-    await this.respond(approval, decision)
+    const accepted = await this.respond(approval, decision)
+    if (!accepted && approval.generation === undefined) throw new Error('Hermes approval is no longer pending (HTTP 409)')
     return { ok: true }
   }
 
-  private async respond(approval: Approval, decision: ApprovalDecision): Promise<void> {
+  private async respond(approval: Approval, decision: ApprovalDecision): Promise<boolean> {
     const send = (async () => {
-      try {
-        await this.opts.respond(approval.runId, approval.requestId, choices[decision])
-      } catch (err) {
-        if ((err as { approvalInactive?: boolean }).approvalInactive) this.remove(approval.id)
-        throw err
-      }
+      const accepted = await this.opts.respond(approval.runId, {
+        request_id: approval.requestId,
+        execution_generation: approval.generation,
+        choice: choices[decision],
+      })
       this.remove(approval.id)
+      return accepted
     })()
     approval.response = send
     try {
-      await send
+      return await send
     } finally {
       approval.response = undefined
     }
@@ -97,10 +105,9 @@ export class HermesApprovals {
     if (this.pending.get(id) !== approval) return
 
     try {
-      await this.respond(approval, 'deny')
-      onTimeout(true)
-    } catch (err) {
-      if (!(err as { approvalInactive?: boolean }).approvalInactive && this.pending.has(id)) {
+      if (await this.respond(approval, 'deny')) onTimeout(true)
+    } catch {
+      if (this.pending.has(id)) {
         this.remove(id)
         onTimeout(false)
       }
@@ -108,9 +115,29 @@ export class HermesApprovals {
   }
 
   responded(runId: string, requestId: unknown) {
-    const matching = [...this.pending.values()].filter((a) => a.runId === runId)
+    const matching = [...this.pending.values()].filter((a) => a.runId === runId && a.generation === undefined)
     if (typeof requestId === 'string') this.remove(JSON.stringify([runId, requestId]))
     else if (matching.length === 1) this.remove(matching[0].id)
+  }
+
+  settled(runId: string, event: Record<string, unknown>) {
+    if (typeof event.prompt_id !== 'string' || typeof event.execution_generation !== 'number') return
+    this.remove(JSON.stringify([runId, event.prompt_id, event.execution_generation]))
+  }
+
+  recover(runId: string, sessionKey: string, controls: unknown[], onTimeout: (accepted: boolean) => void) {
+    const ids = new Set<string>()
+    for (const control of controls) {
+      if (!control || typeof control !== 'object') continue
+      const prompt = control as Record<string, unknown>
+      if (prompt.kind !== 'approval' || typeof prompt.prompt_id !== 'string'
+        || typeof prompt.execution_generation !== 'number') continue
+      ids.add(JSON.stringify([runId, prompt.prompt_id, prompt.execution_generation]))
+      this.request(runId, sessionKey, prompt, onTimeout)
+    }
+    for (const approval of this.pending.values()) {
+      if (approval.runId === runId && approval.generation !== undefined && !ids.has(approval.id)) this.remove(approval.id)
+    }
   }
 
   hasPending(runId: string) {
@@ -125,6 +152,7 @@ export class HermesApprovals {
     for (const approval of this.pending.values()) {
       if (approval.runId === runId) this.remove(approval.id)
     }
+    this.settledControls.delete(runId)
   }
 
   private remove(id: string) {
@@ -132,6 +160,11 @@ export class HermesApprovals {
     if (!approval) return
     clearTimeout(approval.timer)
     this.pending.delete(id)
+    if (approval.generation !== undefined) {
+      const settled = this.settledControls.get(approval.runId) ?? new Set<string>()
+      settled.add(id)
+      this.settledControls.set(approval.runId, settled)
+    }
     this.opts.emit('exec.approval.resolved', { id })
   }
 }

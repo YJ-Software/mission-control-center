@@ -3,6 +3,7 @@ import { HermesChatBridge, UnsupportedOnHermes, type ChatBridgeOptions } from '@
 import { HermesRuntime } from '@/lib/agent-runtime/hermes'
 import { applyInteractionEvent, approvalResolveRequest, seedInteractions } from '@/lib/openclaw/interactions'
 import native from './fixtures/hermes-0.21.5-runs.json'
+import canonical from './fixtures/hermes-0.23.6-runs.json'
 
 /**
  * The bridge exists so no React file has to change. These pin the frame shapes
@@ -21,6 +22,19 @@ function sseResponse(events: Array<Record<string, unknown>>): Response {
     },
   })
   return new Response(body, { status: 200 })
+}
+
+function liveSse(initial: Record<string, unknown>[] = []) {
+  let stream!: ReadableStreamDefaultController<Uint8Array>
+  const emit = (event: Record<string, unknown>) =>
+    stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      stream = controller
+      for (const event of initial) emit(event)
+    },
+  }))
+  return { response, emit, close: () => stream.close() }
 }
 
 function json(value: unknown): Response {
@@ -54,6 +68,40 @@ const chatPayloads = (frames: Record<string, unknown>[]) =>
     .filter((f) => f.event === 'chat')
     .map((f) => f.payload as Record<string, unknown>)
     .filter((p) => p.stream !== 'tool')
+
+describe('Hermes run admission', () => {
+  it.each(['same-key', undefined])('retries runtime_draining after Retry-After with a stable key (%s)', async (idempotencyKey) => {
+    const requests: Array<{ key: string | null; body: RequestInit['body']; time: number }> = []
+    const { bridge } = makeBridge({
+      '/v1/runs/r1/events': () => sseResponse([native.terminal]),
+      '/v1/runs': (init) => {
+        requests.push({ key: new Headers(init?.headers).get('Idempotency-Key'), body: init?.body, time: Date.now() })
+        return requests.length === 1
+          ? Response.json(canonical.draining, { status: 503, headers: { 'Retry-After': '1' } })
+          : Response.json({ ...native.submitted, run_id: 'r1' }, { status: 202 })
+      },
+    })
+    await expect(bridge.call('chat.send', { sessionKey: 's1', message: 'hello', idempotencyKey })).resolves.toEqual({ ok: true, runId: 'r1' })
+    expect(requests).toHaveLength(2)
+    expect(requests[0].key).toEqual(idempotencyKey ?? expect.any(String))
+    expect(requests[1]).toMatchObject({ key: requests[0].key, body: requests[0].body })
+    expect(requests[1].time - requests[0].time).toBeGreaterThanOrEqual(990)
+  })
+
+  it('fails clearly when Retry-After exceeds the admission budget', async () => {
+    const submit = vi.fn(() => Response.json(canonical.draining, { status: 503, headers: { 'Retry-After': '120' } }))
+    const { bridge } = makeBridge({ '/v1/runs': submit }, { admissionTimeoutMs: 500 })
+    await expect(bridge.call('chat.send')).rejects.toThrow(/admission.*0.5s/)
+    expect(submit).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['admission_queued', 'storage_unavailable', undefined])('does not resubmit a different 503 (%s)', async (code) => {
+    const submit = vi.fn(() => Response.json({ error: { code } }, { status: 503 }))
+    const { bridge } = makeBridge({ '/v1/runs': submit })
+    await expect(bridge.call('chat.send')).rejects.toThrow(/HTTP 503/)
+    expect(submit).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe('HermesChatBridge streaming', () => {
   it('accumulates deltas — the browser expects the full text, not fragments', async () => {
@@ -112,6 +160,30 @@ describe('HermesChatBridge streaming', () => {
     // start and completion must share an id or the UI shows two orphan calls
     expect(tools[1].toolCallId).toBe(tools[0].toolCallId)
     expect(tools.map((t) => t.phase)).toEqual(['start', 'result'])
+  })
+
+  it('pairs out-of-order completions by native call ID and preserves the legacy name queue', async () => {
+    const { bridge, frames } = makeBridge({
+      '/v1/runs/r1/events': () => sseResponse([
+        ...canonical.tools.slice(0, 2),
+        { ...native.toolStart, preview: 'legacy-first' },
+        { ...native.toolStart, preview: 'legacy-second' },
+        ...canonical.tools.slice(2),
+        { ...native.toolComplete, error: true },
+        native.toolComplete,
+        native.terminal,
+      ]),
+    })
+    await bridge.pump('r1', 'sess-1')
+    const tools = frames.map(frame => frame.payload as { stream?: string; data: { toolCallId: string; result?: string } })
+      .filter(payload => payload.stream === 'tool').map(payload => payload.data)
+    expect(tools.slice(4)).toMatchObject([
+      { toolCallId: tools[1].toolCallId, result: 'error' },
+      { toolCallId: tools[0].toolCallId, result: 'ok' },
+      { toolCallId: tools[2].toolCallId, result: 'error' },
+      { toolCallId: tools[3].toolCallId, result: 'ok' },
+    ])
+    expect(tools.slice(0, 2)).toMatchObject([{ toolCallId: 'call-a' }, { toolCallId: 'call-b' }])
   })
 
   it('maps run.failed to an error frame with a message', async () => {
@@ -184,6 +256,101 @@ describe('HermesChatBridge streaming', () => {
     const last = chatPayloads(frames).at(-1)!
     expect(last.state).toBe('error')
     expect(String(last.errorMessage)).toMatch(/run result could not be confirmed/)
+  })
+})
+
+describe('Hermes canonical run controls', () => {
+  const run = '/v1/runs/canonical'
+  const session = 'session-canonical'
+  const request = { event: 'approval.request', ...canonical.prompt }
+  const settled = { event: 'approval.settled', prompt_id: canonical.prompt.prompt_id, execution_generation: canonical.prompt.execution_generation }
+
+  it.each([['allow-once', 'once'], ['deny', 'deny']])('recovers the pending prompt from GET and sends %s with its generation', async (decision, choice) => {
+    const respond = vi.fn((_init?: RequestInit) => json({ run_id: 'canonical' }))
+    const { bridge, frames } = makeBridge({
+      [`${run}/events`]: () => sseResponse([]),
+      [`${run}/approval`]: respond,
+      [run]: () => json(respond.mock.calls.length
+        ? { status: 'completed', pending_controls: [], output: 'done' }
+        : { status: 'waiting_for_approval', pending_controls: [canonical.prompt, { kind: 'clarify' }] }),
+    }, { pollIntervalMs: 10 })
+    const pump = bridge.pump('canonical', session)
+    await vi.waitFor(() => expect(frames[0]?.event).toBe('exec.approval.requested'))
+    const [item] = seedInteractions({ exec: await bridge.call('exec.approval.list') })
+    expect(item).toMatchObject({ command: canonical.prompt.command })
+    await expect(bridge.call('exec.approval.resolve', { id: item.id, decision })).resolves.toEqual({ ok: true })
+    expect(JSON.parse(respond.mock.calls[0][0]?.body as string)).toEqual({
+      request_id: canonical.prompt.prompt_id, execution_generation: canonical.prompt.execution_generation, choice,
+    })
+    await pump
+    expect(chatPayloads(frames).at(-1)).toMatchObject({ state: 'final' })
+  })
+
+  it('closes only the matching generation on approval.settled and removes a missed settlement on polling', async () => {
+    const stream = liveSse([request, { ...settled, execution_generation: 1 }])
+    let controls = [canonical.prompt]
+    const { bridge, frames } = makeBridge({
+      [`${run}/events`]: () => stream.response,
+      [run]: () => json({ status: 'running', pending_controls: controls }),
+    }, { pollIntervalMs: 10, reconcileTimeoutMs: 150 })
+    const pump = bridge.pump('canonical', session)
+    await vi.waitFor(() => expect(frames.map(f => f.event)).toEqual(['exec.approval.requested']))
+    stream.emit(settled)
+    await vi.waitFor(() => expect(frames.map(f => f.event)).toEqual(['exec.approval.requested', 'exec.approval.resolved']))
+    stream.emit({ ...request, prompt_id: 'second-prompt' })
+    await vi.waitFor(() => expect(frames.at(-1)?.event).toBe('exec.approval.requested'))
+    controls = []
+    stream.close()
+    await pump
+    expect(frames.filter(f => f.event === 'exec.approval.resolved')).toHaveLength(2)
+  })
+
+  it('clears a stale approval as already settled on HTTP 409 approval_not_pending', async () => {
+    const stream = liveSse([request])
+    const { bridge, frames } = makeBridge({
+      [`${run}/events`]: () => stream.response,
+      [`${run}/approval`]: () => Response.json(canonical.approvalInactive, { status: 409 }),
+    })
+    const pump = bridge.pump('canonical', session)
+    await vi.waitFor(() => expect(frames[0]?.event).toBe('exec.approval.requested'))
+    const [item] = seedInteractions({ exec: await bridge.call('exec.approval.list') })
+    await expect(bridge.call('exec.approval.resolve', { id: item.id, decision: 'allow-once' })).resolves.toEqual({ ok: true })
+    await expect(bridge.call('exec.approval.list')).resolves.toEqual({ approvals: [] })
+    stream.emit(native.terminal)
+    stream.close()
+    await pump
+  })
+
+  it('exposes a lost execution after stream loss and acknowledges the exact admission', async () => {
+    const respond = vi.fn((_init?: RequestInit) => json({ outcome: 'interrupted' }))
+    const stop = vi.fn()
+    const { bridge, frames } = makeBridge({
+      [`${run}/events`]: () => sseResponse([{ event: 'message.delta', delta: 'partial' }]),
+      [`${run}/resolve-unknown`]: respond,
+      [`${run}/stop`]: stop,
+      [run]: () => json(canonical.unknown),
+    })
+    await bridge.pump('canonical', session)
+    expect(chatPayloads(frames).at(-1)).toMatchObject({ state: 'unknown', runId: 'canonical' })
+    await expect(bridge.call('chat.history', { sessionKey: session })).resolves.toMatchObject({ unknownRunId: 'canonical' })
+    await expect(bridge.call('chat.abort', { sessionKey: session })).resolves.toEqual({ ok: true })
+    expect(JSON.parse(respond.mock.calls[0][0]?.body as string)).toEqual({
+      admission_id: canonical.unknown.admission_id, execution_generation: canonical.unknown.execution_generation,
+    })
+    expect(stop).not.toHaveBeenCalled()
+    expect(chatPayloads(frames).at(-1)).toMatchObject({ state: 'aborted', message: { content: [{ text: 'partial' }] } })
+    await expect(bridge.call('chat.history', { sessionKey: session })).resolves.toEqual({ messages: [] })
+  })
+
+  it('recovers the identity if Stop races with reconciliation', async () => {
+    const respond = vi.fn(() => json({ outcome: 'interrupted' }))
+    const { bridge } = makeBridge({
+      [`${run}/stop`]: () => Response.json({ error: { code: 'unknown_execution' } }, { status: 409 }),
+      [`${run}/resolve-unknown`]: respond,
+      [run]: () => json(canonical.unknown),
+    })
+    await expect(bridge.call('chat.abort', { sessionKey: session, runId: 'canonical' })).resolves.toEqual({ ok: true })
+    expect(respond).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -274,18 +441,6 @@ describe('native Hermes 0.21.5 run contract', () => {
   const session = 'fixture-session'
   const request = native.approvalRequest
 
-  function liveSse(initial: Record<string, unknown>[] = []) {
-    let stream!: ReadableStreamDefaultController<Uint8Array>
-    const emit = (event: Record<string, unknown>) =>
-      stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
-    const response = new Response(new ReadableStream<Uint8Array>({
-      start(controller) {
-        stream = controller
-        for (const event of initial) emit(event)
-      },
-    }))
-    return { response, emit, close: () => stream.close() }
-  }
 
   it('pairs two same-name starts FIFO and consumes each completion once', async () => {
     const { bridge, frames } = makeBridge({
