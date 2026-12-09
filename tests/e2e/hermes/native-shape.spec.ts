@@ -69,10 +69,24 @@ test('matches native health, session, usage, history, job and run fixtures', asy
     expect(sessions).toEqual(fixtureShape({ ...reads.sessions, data: [] }))
     expect(sessions.data.find(row => row.id === session)).toEqual(fixtureShape(reads.sessions.data[0]))
 
-    const messages = await native('GET', `${sessionPath}/messages?order=latest&limit=2`)
-    expect(messages).toEqual(fixtureShape(reads.historyLatest))
-    expect(messages).toMatchObject({ session_id: session, pagination: reads.historyLatest.pagination })
+    const messages = await native<{ data: { role: string; content: string | null; timestamp: number }[] }>(
+      'GET', `${sessionPath}/messages?order=latest&limit=2`,
+    )
     const allMessages = await native('GET', `${sessionPath}/messages`)
+    if (messages.data.some(row => row.role === 'session_meta')) {
+      // The canonical transcript can place a metadata row after the final reply.
+      expect(messages).toMatchObject({
+        object: 'list',
+        data: expect.arrayContaining([
+          expect.objectContaining({ role: 'assistant', content: expect.stringContaining('HERMES_WIRE_SHAPE') }),
+          expect.objectContaining({ role: 'session_meta', content: null, timestamp: expect.any(Number) }),
+        ]),
+      })
+      expect(allMessages).toEqual(expect.objectContaining({ data: fixtureShape(reads.historyLatest.data) }))
+    } else {
+      expect(messages).toEqual(fixtureShape(reads.historyLatest))
+    }
+    expect(messages).toMatchObject({ session_id: session, pagination: reads.historyLatest.pagination })
     expect(allMessages).toEqual(expect.objectContaining({ pagination: fixtureShape(reads.historyDefaultPagination) }))
 
     const { job } = await native<{ job: { id: string } }>('POST', '/api/jobs', 200, {
