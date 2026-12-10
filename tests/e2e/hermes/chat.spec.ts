@@ -7,10 +7,22 @@ import { hermesApi, native, requireHermes } from './target'
 
 type ChatFrame = { runId: string; sessionKey: string; state?: string; data?: { phase: string; name: string } }
 
-test.beforeEach(async ({ request, baseURL }) => requireHermes(request, baseURL))
+const nextChatSessionKey = 'mcc-e2e-next-chat-session'
+
+test.beforeEach(async ({ request, baseURL, page }) => {
+  await requireHermes(request, baseURL)
+  await page.addInitScript((key) => {
+    if (location.pathname !== '/chat') return
+    const session = sessionStorage.getItem(key)
+    if (!session) return
+    localStorage.setItem('chat-page-session', session)
+    sessionStorage.removeItem(key)
+  }, nextChatSessionKey)
+})
 
 async function openChat(page: Page, session: string) {
-  await page.evaluate((key) => localStorage.setItem('chat-page-session', key), session)
+  // The login landing page can be /talk, which saves its own active session.
+  await page.evaluate(({ key, session }) => sessionStorage.setItem(key, session), { key: nextChatSessionKey, session })
   const frames: ChatFrame[] = []
   page.on('websocket', ws => {
     if (new URL(ws.url()).pathname !== '/ws') return
