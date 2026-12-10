@@ -1,5 +1,6 @@
 import { expect, type APIRequestContext } from '@playwright/test'
 import { sshExec } from '../../../scripts/e2e/twnoc/lib/ssh.mjs'
+import type { SshExecInput } from '../../../scripts/e2e/twnoc/lib/ssh'
 
 const nativeRequest = String.raw`
 import json, pathlib, re, sys, urllib.error, urllib.request
@@ -58,13 +59,56 @@ function quote(value: string) {
   return "'" + value.replace(/'/g, "'\\''") + "'"
 }
 
+export const selectProbePython = `
+for python do
+  if [ -x "$python" ] && "$python" -c 'import sqlite3, ssl, sys, yaml; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
+    printf '%s\\n' "$python"
+    exit 0
+  fi
+done
+exit 42
+`
+
+const discoverProbePython = `
+set -- /opt/hermes/.venv/bin/python "$HOME"/.hermes/tools/python-*/bin/python3 "$(command -v python3)"
+${selectProbePython}
+`
+
+const hermesCommand = 'cd / && sudo -u hermes -H env XDG_RUNTIME_DIR=/run/user/$(id -u hermes) ' +
+  'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u hermes)/bus '
+const probePythons = new Map<string, Promise<string>>()
+
+function getProbePython(target: Omit<SshExecInput, 'command' | 'timeoutMs'>) {
+  const key = JSON.stringify(target)
+  const cached = probePythons.get(key)
+  if (cached) return cached
+
+  const selection = sshExec({ ...target, command: hermesCommand + 'sh -c ' + quote(discoverProbePython), timeoutMs: 25_000 })
+    .then(({ code, stdout }) => {
+      if (code === 42) {
+        throw new Error('No usable Hermes probe Python (checked the legacy venv, PM tools, and system python3 for Python 3.9+, SQLite, SSL, and PyYAML)')
+      }
+      if (code !== 0) throw new Error(`Hermes probe Python discovery failed over SSH (exit ${code})`)
+      return stdout.trim()
+    })
+    .catch(error => {
+      probePythons.delete(key)
+      throw error
+    })
+  probePythons.set(key, selection)
+  return selection
+}
+
 export async function onHermes<T>(script: string, args: string[] = [], timeoutMs = 25_000): Promise<T> {
-  const { E2E_SSH_HOST: host, E2E_SSH_USER: user, E2E_SSH_KEY: keyPath, E2E_SSH_PORT: port } = process.env
+  const {
+    E2E_SSH_HOST: host, E2E_SSH_USER: user, E2E_SSH_KEY: keyPath, E2E_SSH_PORT: port,
+    E2E_SSH_KNOWN_HOSTS: knownHostsPath,
+  } = process.env
   if (!host || !user || !keyPath) throw new Error('Set E2E_SSH_HOST, E2E_SSH_USER, and E2E_SSH_KEY')
-  const command = 'cd / && sudo -u hermes -H env XDG_RUNTIME_DIR=/run/user/$(id -u hermes) ' +
-    'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u hermes)/bus ' +
-    ['/opt/hermes/.venv/bin/python', '-c', script, ...args].map(quote).join(' ')
-  const { code, stdout, stderr } = await sshExec({ host, user, keyPath, port, command, timeoutMs })
+  const target = { host, user, keyPath, port, knownHostsPath }
+  const python = await getProbePython(target)
+  const command = hermesCommand + [python, '-c', script, ...args].map(quote).join(' ')
+  const { code, stdout, stderr } = await sshExec({ ...target, command, timeoutMs })
   if (code !== 0) {
     // Only include the exception class. Remote diagnostics may contain config values.
     const errorType = stderr.trim().split('\n').at(-1)?.match(/^([\w.]+):/)?.[1]
