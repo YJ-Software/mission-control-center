@@ -1,7 +1,7 @@
 {
   "latest": {
-    "version": "0.5.7",
-    "mccVersion": "0.5.7",
+    "version": "0.5.8",
+    "mccVersion": "0.5.8",
     "openclawVersion": "2026.12.1",
     "validated": {
       "openclaw": [
@@ -20,22 +20,50 @@
       ],
       "hermes": [
         "0.21.5",
-        "v2026.9.24"
+        "v2026.9.24",
+        "0.23.6",
+        "v0.23.6"
       ]
     },
-    "releaseDate": "2026-12-02T14:42:13.998Z",
-    "notes": "- 晨報「社群熱點」預設範本改用 OpenCLI 抓 Reddit（Reddit 已封鎖 top.json）；未自訂過的範本會自動更新\n- E2E：新增 Hermes 模式（npm run test:e2e:hermes），支援自訂 SSH 連接埠\n- E2E：修正 ImunifyAV／NotebookLM 安裝測試誤判失敗（錯誤選擇器誤抓 Next.js 路由播報元素）\n- 已驗證 OpenClaw 2026.12.1（全新部署 E2E＋Telegram、0.5.7 smoke 23/23）",
+    "releaseDate": "2026-12-10T13:32:22.283Z",
+    "notes": "- Hermes v0.23.6 support: canonical approvals (prompt_id + execution_generation, approval.settled), automatic retry on runtime_draining 503, tool results paired by tool_call_id, version detection from install provenance or git tag, and acknowledgement of runs left in the unknown state (resolve-unknown)\n- Chat: the selected conversation is kept after a backup restore; duplicate stop acknowledgements and stale end-of-run events no longer clear the current stream\n- E2E: Hermes probes find Python on both the legacy venv and the PM (Python 3.14) install; fixed a session-seeding race in the streaming test\n- Validated Hermes adds 0.23.6 / v0.23.6 (OCD PM-installer path, Python 3.14). OpenClaw validated list unchanged",
     "artifacts": [
       {
         "platform": "linux",
         "arch": "x64",
-        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.7/mission-control-v0.5.7-linux-x64.tar.gz",
-        "sha256": "ba1e24ce2d38d94f368e1cb18ddc2312805b734cb589eb7b58c9de313f8d9337",
-        "size": 27002172
+        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.8/mission-control-v0.5.8-linux-x64.tar.gz",
+        "sha256": "d1b25d6c4e2b6f0b876fa71232d4b1a1dc14337747118d3faa0c23fad5150108",
+        "size": 27008829
       }
     ]
   },
   "history": [
+    {
+      "version": "0.5.7",
+      "mccVersion": "0.5.7",
+      "openclawVersion": "2026.12.1",
+      "validated": {
+        "openclaw": [
+          "2026.9.9",
+          "2026.10.2",
+          "2026.10.3",
+          "2026.10.5",
+          "2026.10.7",
+          "2026.10.8",
+          "2026.11.2",
+          "2026.11.6",
+          "2026.11.10",
+          "2026.11.11",
+          "2026.11.13",
+          "2026.12.1"
+        ],
+        "hermes": [
+          "0.21.5",
+          "v2026.9.24"
+        ]
+      },
+      "releaseDate": "2026-12-02T14:42:13.998Z"
+    },
     {
       "version": "0.5.6",
       "mccVersion": "0.5.6",
@@ -230,22 +258,6 @@
         ]
       },
       "releaseDate": "2026-11-09T16:38:00.202Z"
-    },
-    {
-      "version": "0.4.7",
-      "mccVersion": "0.4.7",
-      "openclawVersion": "2026.10.8",
-      "validated": {
-        "openclaw": [
-          "2026.9.9",
-          "2026.10.2",
-          "2026.10.3",
-          "2026.10.5",
-          "2026.10.7",
-          "2026.10.8"
-        ]
-      },
-      "releaseDate": "2026-10-28T08:41:20.281Z"
     }
   ]
 }
