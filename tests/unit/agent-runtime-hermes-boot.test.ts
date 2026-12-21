@@ -11,7 +11,7 @@ import { resolveHermesConfig } from '@/lib/agent-runtime/hermes-config'
 
 const m = vi.hoisted(() => ({
   installed: vi.fn(), listens: vi.fn(), upstream: vi.fn(), bootstrap: vi.fn(),
-  initDb: vi.fn(), dbSelect: vi.fn(), shutdown: vi.fn(), wiki: vi.fn(),
+  initDb: vi.fn(), closeDb: vi.fn(), dbSelect: vi.fn(), shutdown: vi.fn(), wiki: vi.fn(),
   tunnel: vi.fn(), cs: vi.fn(), legacyRecovery: vi.fn(), schedule: vi.fn(), opencli: vi.fn(),
   webSockets: [] as EventEmitter[],
 }))
@@ -39,7 +39,7 @@ vi.mock('ws', async () => {
   }
 })
 vi.mock('@/lib/agent-runtime/bootstrap', () => ({ bootstrapEnvLocal: m.bootstrap }))
-vi.mock('@/lib/db', () => ({ initDb: m.initDb, db: { select: m.dbSelect }, closeDb: vi.fn() }))
+vi.mock('@/lib/db', () => ({ initDb: m.initDb, db: { select: m.dbSelect }, closeDb: m.closeDb }))
 vi.mock('@/lib/shutdown', () => ({ createGracefulShutdown: () => m.shutdown, exitOnListenError: vi.fn(), trackConnections: () => new Set() }))
 vi.mock('@/lib/terminal/session-manager', () => ({ TerminalSessionManager: class {} }))
 vi.mock('@/lib/morning-report/tunnel', () => ({ startTunnel: m.tunnel, stopTunnel: vi.fn() }))
@@ -155,24 +155,28 @@ it('boots Hermes before accepting browser RPC and skips OpenClaw-only boot work'
   expect(authHeaders).toEqual([`Bearer ${gatewayKey!}`, `Bearer ${rotatedKey}`, `Bearer ${rotatedKey}`])
 })
 
-it('skips Hermes provisioning when the port is taken, so a restart loop never restarts the gateway', async () => {
+it('exits with 1 before Hermes provisioning when the port is taken, so a restart loop never restarts the gateway', async () => {
   const holder = createServer()
   await new Promise<void>((r) => holder.listen(0, '127.0.0.1', r))
   const { port } = holder.address() as AddressInfo
   try {
     vi.stubEnv('PORT', String(port))
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => {}) as never)
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
     m.listens.mockReset()
+    m.closeDb.mockReset()
 
     await import('../../server')
-    // listen 仍照常執行，由它失敗並走 exitOnListenError
-    await vi.waitFor(() => expect(m.listens).toHaveBeenCalledWith(port, '127.0.0.1'))
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledExactlyOnceWith(1))
+    // 不可略過設定後又監聽成功：那樣 Hermes API 會一直沒設定
+    expect(m.listens).not.toHaveBeenCalled()
+    expect(m.closeDb).toHaveBeenCalledOnce()
     expect(processMocks.execFile).not.toHaveBeenCalled()
     expect(fetchMock).not.toHaveBeenCalled()
     expect(existsSync(join(state.hermes, '.env'))).toBe(false)
-    expect(warn.mock.calls.filter(([msg]) => String(msg).includes(`127.0.0.1:${port}`) && String(msg).includes('EADDRINUSE'))).toHaveLength(1)
+    expect(error.mock.calls.filter(([msg]) => String(msg).includes(`127.0.0.1:${port}`) && String(msg).includes('EADDRINUSE'))).toHaveLength(1)
   } finally {
     await new Promise((r) => holder.close(r))
   }

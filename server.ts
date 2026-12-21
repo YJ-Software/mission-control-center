@@ -621,18 +621,20 @@ app.prepare().then(async () => {
       if (level === 'warn') console.warn('[Hermes]', message)
       else console.log('[Hermes]', message)
     })
-    // 埠綁不到時，下面的 listen 會失敗並結束、由 systemd 反覆重啟；
-    // API 設定可能重啟 hermes-gateway，不可跟著每一輪都做一次。
+    // API 設定可能重啟 hermes-gateway。埠綁不到時先結束、由 systemd 重試，不可每一輪都重啟它；
+    // 也不能只略過設定：埠若隨後空出來，MCC 會監聽成功但 API 一直沒設定。
     const bindError = await probeBindError(host, port)
     if (bindError) {
-      console.warn(`[Hermes] API setup skipped: cannot listen on ${host}:${port} (${bindError})`)
-    } else {
-      const { provisionHermesApi } = await import('./src/lib/agent-runtime/hermes-host')
-      try {
-        await provisionHermesApi()
-      } catch (err) {
-        console.warn('[Hermes] API setup failed:', (err as Error).message)
-      }
+      console.error(`[Server] Cannot listen on ${host}:${port} (${bindError}); exiting with code 1`)
+      closeDb()
+      process.exit(1)
+      return
+    }
+    const { provisionHermesApi } = await import('./src/lib/agent-runtime/hermes-host')
+    try {
+      await provisionHermesApi()
+    } catch (err) {
+      console.warn('[Hermes] API setup failed:', (err as Error).message)
     }
     const [{ HermesChatBridge, routeBrowserFrame, rpcResponseFrame }, { HermesRuntime }] = await Promise.all([
       import('./src/lib/agent-runtime/chat-bridge'),
