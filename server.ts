@@ -35,6 +35,7 @@ import { describeCliError, openclawCliEnv } from './src/lib/gateway/openclaw-cli
 import { withOpenclawCli } from './src/lib/openclaw/cli-limiter'
 import { initDb, db, closeDb } from './src/lib/db'
 import { createGracefulShutdown, exitOnListenError, trackConnections } from './src/lib/shutdown'
+import { probeBindError } from './src/lib/port-probe'
 import { morningReportConfig } from './src/lib/schema'
 import { eq } from 'drizzle-orm'
 import { startTunnel, stopTunnel } from './src/lib/morning-report/tunnel'
@@ -61,6 +62,7 @@ if (!process.env.PATH?.includes(localBin)) {
 
 const dev = process.env.NODE_ENV !== 'production'
 const port = parseInt(process.env.PORT || '3737', 10)
+const host = process.env.HOST || '127.0.0.1'
 
 // In production (standalone release), Next.js ships a pre-serialized config
 // in `.next/required-server-files.json`. Inject it via the private env var
@@ -619,11 +621,18 @@ app.prepare().then(async () => {
       if (level === 'warn') console.warn('[Hermes]', message)
       else console.log('[Hermes]', message)
     })
-    const { provisionHermesApi } = await import('./src/lib/agent-runtime/hermes-host')
-    try {
-      await provisionHermesApi()
-    } catch (err) {
-      console.warn('[Hermes] API setup failed:', (err as Error).message)
+    // 埠綁不到時，下面的 listen 會失敗並結束、由 systemd 反覆重啟；
+    // API 設定可能重啟 hermes-gateway，不可跟著每一輪都做一次。
+    const bindError = await probeBindError(host, port)
+    if (bindError) {
+      console.warn(`[Hermes] API setup skipped: cannot listen on ${host}:${port} (${bindError})`)
+    } else {
+      const { provisionHermesApi } = await import('./src/lib/agent-runtime/hermes-host')
+      try {
+        await provisionHermesApi()
+      } catch (err) {
+        console.warn('[Hermes] API setup failed:', (err as Error).message)
+      }
     }
     const [{ HermesChatBridge, routeBrowserFrame, rpcResponseFrame }, { HermesRuntime }] = await Promise.all([
       import('./src/lib/agent-runtime/chat-bridge'),
@@ -819,7 +828,6 @@ app.prepare().then(async () => {
   process.on('SIGTERM', gracefulShutdown)
   process.on('SIGINT', gracefulShutdown)
 
-  const host = process.env.HOST || '127.0.0.1'
   exitOnListenError(server, { host, port, shutdown: gracefulShutdown })
   server.listen(port, host, () => {
     console.log(`\n🚀 Mission Control running`)

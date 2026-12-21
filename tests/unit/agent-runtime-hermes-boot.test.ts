@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { existsSync, writeFileSync } from 'node:fs'
+import { createServer, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { loadEnvConfig } from '@next/env'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -55,6 +56,9 @@ vi.mock('@/lib/system-update/dpkg-boot-check', () => ({ runDpkgBootCheck: vi.fn(
 let state: ReturnType<typeof stubHermesHome>
 
 beforeEach(() => {
+  vi.resetModules()
+  vi.clearAllMocks()
+  m.webSockets.length = 0
   state = stubHermesHome()
   vi.stubEnv('PORT', '0')
   vi.stubEnv('HOST', '127.0.0.1')
@@ -149,4 +153,27 @@ it('boots Hermes before accepting browser RPC and skips OpenClaw-only boot work'
   await vi.waitFor(() => expect(ws.send).toHaveBeenCalledTimes(4))
   expect(JSON.parse(ws.send.mock.calls.at(-1)![0])).toMatchObject({ type: 'res', id: 'req-2', ok: true, payload: { models: [] } })
   expect(authHeaders).toEqual([`Bearer ${gatewayKey!}`, `Bearer ${rotatedKey}`, `Bearer ${rotatedKey}`])
+})
+
+it('skips Hermes provisioning when the port is taken, so a restart loop never restarts the gateway', async () => {
+  const holder = createServer()
+  await new Promise<void>((r) => holder.listen(0, '127.0.0.1', r))
+  const { port } = holder.address() as AddressInfo
+  try {
+    vi.stubEnv('PORT', String(port))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    m.listens.mockReset()
+
+    await import('../../server')
+    // listen 仍照常執行，由它失敗並走 exitOnListenError
+    await vi.waitFor(() => expect(m.listens).toHaveBeenCalledWith(port, '127.0.0.1'))
+    expect(processMocks.execFile).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(existsSync(join(state.hermes, '.env'))).toBe(false)
+    expect(warn.mock.calls.filter(([msg]) => String(msg).includes(`127.0.0.1:${port}`) && String(msg).includes('EADDRINUSE'))).toHaveLength(1)
+  } finally {
+    await new Promise((r) => holder.close(r))
+  }
 })
