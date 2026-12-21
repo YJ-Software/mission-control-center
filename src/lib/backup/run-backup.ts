@@ -60,17 +60,7 @@ export function defaultTar(args: string[]): Promise<void> {
 
 const defaultDeps = (): BackupRunDeps => ({
   startJob,
-  openclawCreate: (outDir, log) => {
-    const refuse = async () => { throw new Error('gateway control is not available during backup') }
-    return createOpenClawBackup(outDir, {
-      run: defaultOpenClawBackendRun,
-      fs,
-      home: os.homedir(),
-      gateway: { stop: refuse, start: refuse, waitHealthy: refuse as never },
-      now: () => new Date(),
-      log,
-    })
-  },
+  openclawCreate: (outDir, log) => createOpenClawBackup(outDir, { run: defaultOpenClawBackendRun, log }),
   snapshotMccDb,
   markSnapshotRow: markBackupRowInSnapshot,
   copyEnvFile,

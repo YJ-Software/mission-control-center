@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'child_process'
 import { promisify } from 'util'
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import { backupExtraFolder } from './extra-folder'
 import { getScriptsDir, getBackupOutputDir, formatBytes, checkScriptsAvailable } from './helpers'
@@ -8,6 +9,7 @@ import { classifyBackupFile, type BackupKind } from './archive-format'
 import { resolveInsideDirs } from './path-guard'
 import { buildCurlAuthConfig, redactSecretValues } from './secrets'
 import { readGatewayActionTimeout } from '@/lib/openclaw/gateway-systemd'
+import { convertAgentDatabasesToWal } from './agent-db-wal'
 
 const execFileAsync = promisify(execFile)
 
@@ -79,18 +81,39 @@ export async function runExtraBackup(
 export async function runRestore(file: string, dryRun = false): Promise<string> {
   const scriptsDir = getScriptsDir()
   const restoreScript = path.join(scriptsDir, 'restore.sh')
-  const args = [restoreScript, file]
-  if (dryRun) args.push('--dry-run')
+  const archive = path.resolve(file)
+  let staging: string | undefined
+  try {
+    let input = archive
+    if (!dryRun) {
+      const tar = (args: string[]) => execFileAsync('tar', ['--force-local', ...args], {
+        timeout: 30 * 60_000, maxBuffer: 256 * 1024 * 1024,
+      })
+      const { stdout } = await tar(['-tzf', archive])
+      const roots = new Set([...stdout.matchAll(/^(?:\.\/)*(openclaw-backup_[^/\n]+)\/agents\/[^/\n]+\/agent\/openclaw-agent\.sqlite$/gm)].map((match) => match[1]))
+      if (roots.size) {
+        // 舊腳本會原樣複製 agents 並自行啟動 gateway。先轉換私人副本，保留原備份。
+        staging = fs.mkdtempSync(path.join(os.tmpdir(), 'mcc-legacy-restore-'))
+        const content = path.join(staging, 'content')
+        fs.mkdirSync(content, { mode: 0o700 })
+        await tar(['--no-same-owner', '-xzf', archive, '-C', content])
+        for (const root of roots) convertAgentDatabasesToWal(path.join(content, root))
+        input = path.join(staging, path.basename(archive))
+        await tar(['-czf', input, '-C', content, '.'])
+      }
+    }
 
-  // The operator supplies restore.sh (by default from myclaw-backup). MCC
-  // controls the Bash deadline. The script and its gateway helpers own any inner
-  // stop/start deadlines, so long stops still depend on the installed script.
-  const { stdout, stderr } = await execFileAsync('/bin/bash', args, {
-    timeout: dryRun ? 180_000 : await readGatewayActionTimeout('restart', 180_000),
-    env: { ...process.env, HOME: process.env.HOME },
-  })
-
-  return stdout + (stderr ? '\n' + stderr : '')
+    const args = [restoreScript, input]
+    if (dryRun) args.push('--dry-run')
+    // 舊腳本由操作者提供，停啟 gateway 的內部逾時由腳本處理。
+    const { stdout, stderr } = await execFileAsync('/bin/bash', args, {
+      timeout: dryRun ? 180_000 : await readGatewayActionTimeout('restart', 180_000),
+      env: { ...process.env, HOME: process.env.HOME },
+    })
+    return stdout + (stderr ? '\n' + stderr : '')
+  } finally {
+    if (staging) fs.rmSync(staging, { recursive: true, force: true })
+  }
 }
 
 // --- FTP upload ---

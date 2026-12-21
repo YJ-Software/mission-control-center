@@ -1,6 +1,7 @@
 import * as diskFs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import './helpers/offline-owner-mocks'
 import {
@@ -9,6 +10,7 @@ import {
   restoreOpenClawBackup,
   type OpenClawBackendDeps,
 } from '@/lib/backup/openclaw-backend'
+import { convertAgentDatabasesToWal } from '@/lib/backup/agent-db-wal'
 
 const HOME = '/home/u'
 
@@ -147,6 +149,7 @@ function setup(opts: { healthy?: boolean | 'throw'; restoreCode?: number } = {})
   const deps: OpenClawBackendDeps = {
     fs: fs as unknown as OpenClawBackendDeps['fs'],
     home: HOME,
+    convertAgentDatabasesToWal: () => {},
     now: () => new Date('2026-10-06T08:00:00.123Z'),
     log: (_s, t) => logs.push(t),
     gateway: {
@@ -157,6 +160,7 @@ function setup(opts: { healthy?: boolean | 'throw'; restoreCode?: number } = {})
         if (opts.healthy === 'throw') throw new Error('probe boom')
         return opts.healthy !== false
       },
+      waitAgentDatabases: async () => [],
     },
     run: async (args) => {
       calls.push(args)
@@ -268,6 +272,41 @@ describe('createOpenClawBackup / verify', () => {
   })
 })
 
+it('還原在停止 gateway 前轉換 SQLite，保留資料、檔案權限與擁有者', async () => {
+  const home = diskFs.mkdtempSync(join(tmpdir(), 'mcc-agent-db-'))
+  const { deps } = setup()
+  let stagedDb = ''
+  let original: diskFs.Stats
+  deps.fs = diskFs
+  deps.home = home
+  deps.convertAgentDatabasesToWal = convertAgentDatabasesToWal
+  deps.run = async (args) => {
+    const agent = join(args[args.indexOf('--target') + 1], 'ROOT', 'payload', 'posix', home, '.openclaw', 'agents', 'main', 'agent')
+    diskFs.mkdirSync(agent, { recursive: true })
+    stagedDb = join(agent, 'openclaw-agent.sqlite')
+    const db = new Database(stagedDb)
+    db.exec('CREATE TABLE sample (value TEXT); INSERT INTO sample VALUES (\'kept\')')
+    db.close()
+    diskFs.chmodSync(stagedDb, 0o640)
+    original = diskFs.statSync(stagedDb)
+    expect([...diskFs.readFileSync(stagedDb).subarray(18, 20)]).toEqual([1, 1])
+    return { code: 0, stdout: '{"archiveRoot":"ROOT"}', stderr: '' }
+  }
+  deps.gateway.stop = async () => {
+    expect([...diskFs.readFileSync(stagedDb).subarray(18, 20)]).toEqual([2, 2])
+  }
+  try {
+    await restoreOpenClawBackup('/a', deps)
+    const live = join(home, '.openclaw', 'agents', 'main', 'agent', 'openclaw-agent.sqlite')
+    expect(diskFs.statSync(live)).toMatchObject({ mode: original!.mode, uid: original!.uid, gid: original!.gid })
+    for (const suffix of ['-wal', '-shm']) expect(diskFs.existsSync(live + suffix)).toBe(false)
+    const db = new Database(live, { readonly: true })
+    try { expect(db.prepare('SELECT value FROM sample').get()).toEqual({ value: 'kept' }) } finally { db.close() }
+  } finally {
+    diskFs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
 function expectOnlyExistingPaths(fs: FakeFs, msg: string) {
   const paths = msg.match(/\/home\/u\/[^\s,;)]+/g) ?? []
   for (const raw of paths) {
@@ -287,12 +326,14 @@ describe('原生備份還原的檔案權限', () => {
     deps = {
       fs: diskFs,
       home,
+      convertAgentDatabasesToWal: () => {},
       now: () => new Date('2026-10-06T08:00:00.123Z'),
       log: vi.fn(),
       gateway: {
         stop: vi.fn(async () => {}),
         start: vi.fn(async () => {}),
         waitHealthy: vi.fn(async () => true),
+        waitAgentDatabases: vi.fn(async () => []),
       },
       run: async (args) => {
         const target = args[args.indexOf('--target') + 1]
@@ -426,6 +467,34 @@ describe('restoreOpenClawBackup', () => {
     expect(events).toEqual([])
   })
 
+  it('暫存資料庫轉換失敗時清理暫存區，保留原資料及 gateway', async () => {
+    const { fs, deps, events } = setup()
+    const before = fs.snapshot(HOME)
+    deps.convertAgentDatabasesToWal = () => { throw new Error('無法將 agent 資料庫切換為 WAL') }
+    await expect(restoreOpenClawBackup('/a', deps)).rejects.toThrow('無法將 agent 資料庫切換為 WAL')
+    expect(fs.snapshot(HOME)).toEqual(before)
+    expect(events).toEqual([])
+  })
+
+  it.each([{ remaining: [] }, { remaining: ['agent-database:main'] }])('偵測到 agent 資料庫故障時只嘗試復原一次（$remaining）', async ({ remaining }) => {
+    const { fs, deps, events } = setup()
+    const convert = vi.fn()
+    deps.convertAgentDatabasesToWal = convert
+    deps.gateway.waitAgentDatabases = vi.fn(async () => remaining)
+      .mockResolvedValueOnce(['agent-database:main'])
+    const before = fs.snapshot(`${HOME}/.openclaw`)
+    const restore = restoreOpenClawBackup('/a', deps)
+    if (remaining.length) {
+      await expect(restore).rejects.toThrow(/agent-database:main.*rolled back/)
+      expect(fs.snapshot(`${HOME}/.openclaw`)).toEqual(before)
+    } else {
+      await expect(restore).resolves.toMatchObject({ preRestoreDir: PRE })
+    }
+    expect(events).toEqual(['stop', 'start', 'wait', 'stop', 'start', 'wait', ...(remaining.length ? ['stop', 'start'] : [])])
+    expect(convert).toHaveBeenCalledTimes(2)
+    expect(convert).toHaveBeenLastCalledWith(`${HOME}/.openclaw`)
+  })
+
   it('unhealthy after restore: rolled back exactly, error says rolled back, gateway last event is start', async () => {
     const { fs, deps, events } = setup({ healthy: false })
     const beforeOpenclaw = fs.snapshot(`${HOME}/.openclaw`)
@@ -498,7 +567,7 @@ describe('restoreOpenClawBackup', () => {
     } catch (e) {
       msg = (e as Error).message
     }
-    expect(msg).toMatch(/not healthy/)
+    expect(msg).toMatch(/gateway 未回應/)
     expect(msg).toMatch(/Rollback of files FAILED/)
     expect(msg).toMatch(/Manual recovery/)
     expect(msg).toContain(PRE)

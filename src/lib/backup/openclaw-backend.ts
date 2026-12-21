@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import type * as NodeFs from 'node:fs'
 import { runOpenclaw, extractJson } from '@/lib/openclaw/models-config'
 import { planCarryOver } from './restore-plan'
+import { checkRestoredGateway, type RestoreGateway } from './restore-gateway-readiness'
 
 export interface OpenClawBackendDeps {
   run(args: string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }>
@@ -10,7 +11,8 @@ export interface OpenClawBackendDeps {
     'existsSync' | 'lstatSync' | 'readdirSync' | 'renameSync' | 'rmSync' | 'cpSync' | 'mkdirSync' | 'mkdtempSync' | 'chmodSync'
   >
   home: string
-  gateway: { stop(): Promise<void>; start(): Promise<void>; waitHealthy(timeoutMs: number): Promise<boolean> }
+  gateway: RestoreGateway
+  convertAgentDatabasesToWal(root: string): void
   now(): Date
   log(stream: 'stdout' | 'stderr' | 'system', text: string): void
 }
@@ -80,7 +82,7 @@ export async function verifyOpenClawBackup(
 
 export async function createOpenClawBackup(
   outDir: string,
-  deps: OpenClawBackendDeps,
+  deps: Pick<OpenClawBackendDeps, 'run' | 'log'>,
 ): Promise<{ archivePath: string; version: string | null; warnings: string[] }> {
   const r = await deps.run(['backup', 'create', '--output', outDir, '--verify', '--json'], CREATE_TIMEOUT_MS)
   if (r.code !== 0) throw cliFailure('openclaw backup create', r, CREATE_TIMEOUT_MS)
@@ -163,8 +165,18 @@ export async function restoreOpenClawBackup(
       const entries = fs.readdirSync(staging) as string[]
       if (entries.length === 1) root = entries[0]
     }
-    if (!root) throw new Error('openclaw backup restore: cannot determine archive root')
+    if (!root || root === '.' || root === '..' || root.includes('/')) {
+      throw new Error('無法判定安全的 OpenClaw 封存根目錄')
+    }
     const payload = join(staging, root, 'payload', 'posix', home)
+    // lstat 只檢查最後一段，先逐段驗證，避免封存的中間目錄連到暫存區之外。
+    let dir = staging
+    for (const part of [root, 'payload', 'posix', ...home.split('/').filter(Boolean)]) {
+      dir = join(dir, part)
+      if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error(`還原封存缺少實體 .openclaw 上層目錄：${dir}`)
+      }
+    }
     stagedOpenclaw = join(payload, '.openclaw')
     stagedSkills = join(payload, '.agents', 'skills')
     if (!fs.lstatSync(stagedOpenclaw, { throwIfNoEntry: false })?.isDirectory()) {
@@ -176,6 +188,7 @@ export async function restoreOpenClawBackup(
     } catch (e) {
       throw new Error(`Cannot normalize restored .openclaw permissions: ${(e as Error).message}`)
     }
+    deps.convertAgentDatabasesToWal(stagedOpenclaw)
     if (fs.existsSync(stagedSkills)) stagedSkillNames = fs.readdirSync(stagedSkills) as string[]
   } catch (e) {
     cleanStaging() // 尚未動到現行資料
@@ -351,8 +364,7 @@ export async function restoreOpenClawBackup(
 
     // 7. 啟動並等健康
     await gateway.start()
-    const healthy = await gateway.waitHealthy(HEALTH_TIMEOUT_MS).catch(() => false)
-    if (!healthy) reason = 'gateway not healthy after restore'
+    await checkRestoredGateway(liveDir, deps, HEALTH_TIMEOUT_MS)
   } catch (e) {
     reason = (e as Error).message
   }

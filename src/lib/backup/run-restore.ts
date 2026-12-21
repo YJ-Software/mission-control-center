@@ -15,6 +15,8 @@ import { classifyBackupFile, parseManifest, type BackupKind, type BackupManifest
 import {
   verifyOpenClawBackup, restoreOpenClawBackup, defaultOpenClawBackendRun, type OpenClawBackendDeps,
 } from './openclaw-backend'
+import { convertAgentDatabasesToWal } from './agent-db-wal'
+import { waitForAgentDatabases } from './restore-gateway-readiness'
 import { preparePendingDbRestore, commitPendingDbRestore, discardPreparedDbRestore, discardPendingDbRestore } from './mcc-state'
 import { checkScriptsAvailable } from './helpers'
 import { BackupBusyError, isBackupOrRestoreBusy, acquireLock, releaseLock } from './lock'
@@ -141,6 +143,7 @@ const defaultDeps = (): RestoreDeps => ({
       run: defaultOpenClawBackendRun,
       fs,
       home: os.homedir(),
+      convertAgentDatabasesToWal,
       gateway: {
         stop: stopGatewayAndConfirm,
         start: async () => {
@@ -158,6 +161,7 @@ const defaultDeps = (): RestoreDeps => ({
           if (!healthy) await hint()
           return healthy
         },
+        waitAgentDatabases: (timeout) => waitForAgentDatabases(GATEWAY_HTTP, timeout, log),
       },
       now: () => new Date(),
       log,
