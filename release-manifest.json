@@ -1,7 +1,7 @@
 {
   "latest": {
-    "version": "0.5.8",
-    "mccVersion": "0.5.8",
+    "version": "0.5.9",
+    "mccVersion": "0.5.9",
     "openclawVersion": "2026.12.1",
     "validated": {
       "openclaw": [
@@ -25,19 +25,47 @@
         "v0.23.6"
       ]
     },
-    "releaseDate": "2026-12-10T13:32:22.283Z",
-    "notes": "- Hermes v0.23.6 support: canonical approvals (prompt_id + execution_generation, approval.settled), automatic retry on runtime_draining 503, tool results paired by tool_call_id, version detection from install provenance or git tag, and acknowledgement of runs left in the unknown state (resolve-unknown)\n- Chat: the selected conversation is kept after a backup restore; duplicate stop acknowledgements and stale end-of-run events no longer clear the current stream\n- E2E: Hermes probes find Python on both the legacy venv and the PM (Python 3.14) install; fixed a session-seeding race in the streaming test\n- Validated Hermes adds 0.23.6 / v0.23.6 (OCD PM-installer path, Python 3.14). OpenClaw validated list unchanged",
+    "releaseDate": "2026-12-21T15:40:06.686Z",
+    "notes": "- 修正：切換知識庫（wiki）用途時，不再寫入 OpenClaw 2026.12.6 起已移除的設定。舊版 MCC 會因此讓 gateway 不斷重新啟動。\n- 修正：還原備份後，聊天、排程與模型清單可能全部失效（OpenClaw 2026.12.14 以上、記憶體低於 8 GB 的主機）。MCC 會先轉換資料庫格式再換上還原資料。\n- 還原後會確認 agent 資料庫可用才顯示成功；發現異常時會自動修復一次，仍失敗則退回原本的資料。\n- 還原失敗且無法停止 gateway 時，不再搬動資料夾，改為說明原資料位置與手動復原步驟。\n- 寫入 OpenClaw 設定前會先驗證，並保留設定檔的符號連結與權限。",
     "artifacts": [
       {
         "platform": "linux",
         "arch": "x64",
-        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.8/mission-control-v0.5.8-linux-x64.tar.gz",
-        "sha256": "d1b25d6c4e2b6f0b876fa71232d4b1a1dc14337747118d3faa0c23fad5150108",
-        "size": 27008829
+        "url": "https://github.com/YJ-Software/mission-control-center/releases/download/v0.5.9/mission-control-v0.5.9-linux-x64.tar.gz",
+        "sha256": "7bc05c56db3ea3e1c41691bd14a2251b66d35e86ca20f2a5cb516935c09a6c51",
+        "size": 27009628
       }
     ]
   },
   "history": [
+    {
+      "version": "0.5.8",
+      "mccVersion": "0.5.8",
+      "openclawVersion": "2026.12.1",
+      "validated": {
+        "openclaw": [
+          "2026.9.9",
+          "2026.10.2",
+          "2026.10.3",
+          "2026.10.5",
+          "2026.10.7",
+          "2026.10.8",
+          "2026.11.2",
+          "2026.11.6",
+          "2026.11.10",
+          "2026.11.11",
+          "2026.11.13",
+          "2026.12.1"
+        ],
+        "hermes": [
+          "0.21.5",
+          "v2026.9.24",
+          "0.23.6",
+          "v0.23.6"
+        ]
+      },
+      "releaseDate": "2026-12-10T13:32:22.283Z"
+    },
     {
       "version": "0.5.7",
       "mccVersion": "0.5.7",
@@ -241,23 +269,6 @@
         ]
       },
       "releaseDate": "2026-11-19T22:50:55.346Z"
-    },
-    {
-      "version": "0.4.8",
-      "mccVersion": "0.4.8",
-      "openclawVersion": "2026.11.2",
-      "validated": {
-        "openclaw": [
-          "2026.9.9",
-          "2026.10.2",
-          "2026.10.3",
-          "2026.10.5",
-          "2026.10.7",
-          "2026.10.8",
-          "2026.11.2"
-        ]
-      },
-      "releaseDate": "2026-11-09T16:38:00.202Z"
     }
   ]
 }
