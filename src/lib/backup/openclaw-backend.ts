@@ -221,21 +221,27 @@ export async function restoreOpenClawBackup(
     } catch (e) {
       stopErr = (e as Error).message
     }
+    // 已換檔又無法確認 gateway 已停止：舊行程可能仍開著 SQLite，此時再搬目錄會讓之後的寫入落在被搬走的副本而遺失
+    const undoSkipped = stopErr !== null && undo.length > 0
     const undoErrors: string[] = []
-    for (const u of undo.reverse()) {
+    if (undoSkipped) {
+      log('stderr', `無法確認 gateway 已停止，未執行回滾，所有檔案留在原位：${stopErr}`)
+    } else {
+      for (const u of undo.reverse()) {
+        try {
+          u.fn()
+        } catch (e) {
+          undoErrors.push(`${u.label}: ${(e as Error).message}`)
+        }
+      }
       try {
-        u.fn()
+        await gateway.start()
       } catch (e) {
-        undoErrors.push(`${u.label}: ${(e as Error).message}`)
+        startErr = (e as Error).message
       }
     }
-    try {
-      await gateway.start()
-    } catch (e) {
-      startErr = (e as Error).message
-    }
 
-    const filesOk = undoErrors.length === 0
+    const filesOk = !undoSkipped && undoErrors.length === 0
     // 檔案回滾成功時 staging 已無用處（pre 目錄絕不刪）；失敗時保留供人工復原
     if (filesOk) cleanStaging()
     if (filesOk && stopErr === null && startErr === null) {
@@ -254,7 +260,12 @@ export async function restoreOpenClawBackup(
           : 'Files were rolled back; there was no original ~/.openclaw, so no original data exists to recover.',
       )
     } else {
-      lines.push(`Rollback of files FAILED (${undoErrors.join('; ')}). Manual recovery needed.`)
+      lines.push(
+        undoSkipped
+          ? `Rollback was NOT attempted because the gateway could not be stopped (${stopErr}); it may still be running and writing to these files. ` +
+              'Nothing was moved back and none of your original data was deleted. Manual recovery needed.'
+          : `Rollback of files FAILED (${undoErrors.join('; ')}). Manual recovery needed.`,
+      )
       if (where.orig !== null) {
         lines.push(
           `Your ORIGINAL data is at ${where.orig}` + (where.orig === liveDir ? '.' : ` (not at ${liveDir}); it was never deleted.`),
@@ -275,10 +286,24 @@ export async function restoreOpenClawBackup(
         )
       }
       if (parked.size) lines.push(`Replaced skills still parked in ${parkDir}: ${[...parked].join(', ')}.`)
-      if (copiedSkills.size) lines.push(`Restored skills copied into ${liveSkills}: ${[...copiedSkills].join(', ')}.`)
+      // 複製前就先登記，複製失敗時副本可能不存在
+      const copied = [...copiedSkills].filter((x) => fs.lstatSync(join(liveSkills, x), { throwIfNoEntry: false }))
+      if (copied.length) lines.push(`Restored skills copied into ${liveSkills}: ${copied.join(', ')}.`)
       if (fs.existsSync(staging)) lines.push(`Staging directory kept at ${staging}.`)
     }
-    if (stopErr !== null) {
+    if (undoSkipped) {
+      const steps = ['stop the OpenClaw gateway manually and make sure it is no longer running']
+      if (where.orig !== null) {
+        if (carriedIn.size) steps.push(`move the items listed above back into ${where.orig}`)
+        if (fs.existsSync(liveDir)) steps.push(`move the current ${liveDir} aside`)
+        steps.push(`rename ${where.orig} to ${liveDir}`)
+      } else {
+        steps.push('move the restored copy aside if you do not want to keep it (there was no original ~/.openclaw to put back)')
+      }
+      if (parked.size) steps.push(`put the parked skills back into ${liveSkills} in place of the restored ones`)
+      steps.push('start the OpenClaw gateway')
+      lines.push(`To recover: ${steps.map((x, i) => `${i + 1}) ${x}`).join('; ')}.`)
+    } else if (stopErr !== null) {
       lines.push(`The gateway could not be stopped (${stopErr}); it may still be running against the old files, so restart the OpenClaw gateway after fixing the above.`)
     }
     if (startErr !== null) {

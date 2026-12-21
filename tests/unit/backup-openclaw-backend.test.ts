@@ -309,6 +309,80 @@ it('還原在停止 gateway 前轉換 SQLite 並移除過時的 seal，保留資
   }
 })
 
+describe('以真實 SQLite 檔案轉換 agent 資料庫', () => {
+  let home: string
+  beforeEach(() => { home = diskFs.mkdtempSync(join(tmpdir(), 'mcc-agent-db-')) })
+  afterEach(() => diskFs.rmSync(home, { recursive: true, force: true }))
+
+  it('第二個 agent 的資料庫損毀時在換檔前中止，現行資料不變且不停止 gateway', async () => {
+    const { deps, events } = setup()
+    const liveAgent = join(home, '.openclaw', 'agents', 'a-good', 'agent')
+    const liveDb = join(liveAgent, 'openclaw-agent.sqlite')
+    diskFs.mkdirSync(liveAgent, { recursive: true })
+    const live = new Database(liveDb)
+    live.exec("CREATE TABLE sample (value TEXT); INSERT INTO sample VALUES ('live')")
+    live.close()
+    const before = diskFs.readFileSync(liveDb)
+    deps.fs = diskFs
+    deps.home = home
+    deps.run = async (args) => {
+      const agents = join(args[args.indexOf('--target') + 1], 'ROOT', 'payload', 'posix', home, '.openclaw', 'agents')
+      for (const id of ['a-good', 'b-corrupt']) diskFs.mkdirSync(join(agents, id, 'agent'), { recursive: true })
+      const db = new Database(join(agents, 'a-good', 'agent', 'openclaw-agent.sqlite'))
+      db.exec('CREATE TABLE sample (value TEXT)')
+      db.close()
+      diskFs.writeFileSync(join(agents, 'b-corrupt', 'agent', 'openclaw-agent.sqlite'), 'not a database '.repeat(100))
+      return { code: 0, stdout: '{"archiveRoot":"ROOT"}', stderr: '' }
+    }
+    let firstHeader: number[] = []
+    deps.convertAgentDatabasesToWal = (root) => {
+      try {
+        convertAgentDatabasesToWal(root)
+      } finally {
+        firstHeader = [...diskFs.readFileSync(join(root, 'agents', 'a-good', 'agent', 'openclaw-agent.sqlite')).subarray(18, 20)]
+      }
+    }
+    await expect(restoreOpenClawBackup('/a', deps)).rejects.toThrow(/無法將 agent 資料庫切換為 WAL（.*b-corrupt/)
+    expect(firstHeader).toEqual([2, 2]) // 第一個已轉換完成，失敗的確實是第二個
+    expect(events).toEqual([])
+    expect(diskFs.readdirSync(home)).toEqual(['.openclaw'])
+    expect(diskFs.readdirSync(liveAgent)).toEqual(['openclaw-agent.sqlite'])
+    expect(diskFs.readFileSync(liveDb).equals(before)).toBe(true)
+  })
+
+  it('尚未 checkpoint 的 -wal 內已提交的資料在轉換後仍保留', () => {
+    const agent = join(home, 'agents', 'main', 'agent')
+    diskFs.mkdirSync(agent, { recursive: true })
+    const source = join(home, 'source.sqlite')
+    const path = join(agent, 'openclaw-agent.sqlite')
+    const bare = join(home, 'bare.sqlite')
+    const count = (file: string) => {
+      const db = new Database(file)
+      try { return db.prepare('SELECT count(*) AS n FROM sample').get() } finally { db.close() }
+    }
+    const db = new Database(source)
+    try {
+      db.pragma('journal_mode = WAL')
+      db.exec('CREATE TABLE sample (value TEXT)')
+      db.pragma('wal_checkpoint(TRUNCATE)')
+      db.pragma('wal_autocheckpoint = 0')
+      db.exec("INSERT INTO sample VALUES ('one'), ('two')")
+      // 連線仍開啟時複製，才會留下未合併的 -wal（正常關閉會自動 checkpoint）
+      diskFs.copyFileSync(source, path)
+      diskFs.copyFileSync(source + '-wal', path + '-wal')
+      diskFs.copyFileSync(source, bare)
+    } finally {
+      db.close()
+    }
+    expect(count(bare)).toEqual({ n: 0 }) // 資料確實只在 -wal 內
+
+    convertAgentDatabasesToWal(home)
+
+    for (const suffix of ['-wal', '-shm']) expect(diskFs.existsSync(path + suffix)).toBe(false)
+    expect(count(path)).toEqual({ n: 2 })
+  })
+})
+
 function expectOnlyExistingPaths(fs: FakeFs, msg: string) {
   const paths = msg.match(/\/home\/u\/[^\s,;)]+/g) ?? []
   for (const raw of paths) {
@@ -633,6 +707,110 @@ describe('restoreOpenClawBackup', () => {
     expect(msg).not.toContain('pre-restore')
     expect(msg).not.toMatch(/RESTORED data/)
     expectOnlyExistingPaths(fs, msg)
+  })
+
+  describe('回滾時無法確認 gateway 已停止', () => {
+    const PARK = `${HOME}/.agents/skills.pre-restore-2026-10-06T08-00-00-123Z`
+
+    /** 第一次 stop 成功（可換檔），之後一律失敗；記下最後一次 stop 失敗當下的磁碟狀態 */
+    function stopFailsAfterSwap(ctx: ReturnType<typeof setup>) {
+      const state: { atStop: Node | undefined } = { atStop: undefined }
+      let n = 0
+      ctx.deps.gateway.stop = async () => {
+        ctx.events.push('stop')
+        if (n++ === 0) return
+        state.atStop = ctx.fs.snapshot(HOME)
+        throw new Error('stop timed out')
+      }
+      return state
+    }
+    const failMessage = (deps: OpenClawBackendDeps) =>
+      restoreOpenClawBackup('/a', deps).then(() => '', (e) => (e as Error).message)
+
+    it.each(['health', 'recovery'])('換檔後 %s 失敗：不執行任何 undo 也不啟動，訊息指出資料實際位置', async (kind) => {
+      const ctx = setup({ healthy: kind !== 'health' })
+      const { fs, deps, events, logs } = ctx
+      if (kind === 'recovery') deps.gateway.waitAgentDatabases = async () => ['agent-database:main']
+      const state = stopFailsAfterSwap(ctx)
+      const msg = await failMessage(deps)
+
+      expect(fs.snapshot(HOME)).toEqual(state.atStop) // 沒有任何 rename／刪除，staging 也保留
+      expect(events).toEqual(['stop', 'start', 'wait', 'stop', ...(kind === 'recovery' ? ['stop'] : [])])
+      expect(fs.snapshot(PRE)).toMatchObject({ 'openclaw.json': 'LIVE-CONFIG', agents: { main: 'LIVE-AGENT' } })
+      expect(fs.snapshot(`${HOME}/.openclaw`)).toMatchObject({ 'openclaw.json': 'RESTORED-CONFIG', npm: { pkg: 'LIVE-NPM' } })
+      expect(fs.existsSync(FAILED)).toBe(false)
+
+      expect(msg).toContain('Rollback was NOT attempted because the gateway could not be stopped (stop timed out)')
+      expect(msg).toContain('none of your original data was deleted')
+      expect(msg).toContain(`ORIGINAL data is at ${PRE}`)
+      expect(msg).toContain(`RESTORED copy is at ${HOME}/.openclaw `)
+      for (const x of ['extensions', 'npm', 'tmp']) expect(msg).toContain(`${HOME}/.openclaw/${x}`)
+      expect(msg).toContain(`Replaced skills still parked in ${PARK}: s1.`)
+      expect(msg).toMatch(/stop the OpenClaw gateway manually/)
+      expect(msg).toContain(`rename ${PRE} to ${HOME}/.openclaw`)
+      expect(msg).not.toMatch(/rolled back|Rollback of files FAILED/)
+      expectOnlyExistingPaths(fs, msg)
+      expect(logs.some((l) => l.includes('未執行回滾'))).toBe(true)
+    })
+
+    it('還原副本尚未就位：訊息指向暫存區，不宣稱 ~/.openclaw 有資料', async () => {
+      const ctx = setup()
+      const { fs, deps, events } = ctx
+      fs.failOn.push({ op: 'rename', match: /payload.*\.openclaw -> /, once: true })
+      const state = stopFailsAfterSwap(ctx)
+      const msg = await failMessage(deps)
+      expect(fs.snapshot(HOME)).toEqual(state.atStop)
+      expect(events).toEqual(['stop', 'stop'])
+      expect(fs.existsSync(`${HOME}/.openclaw`)).toBe(false)
+      expect(msg).toContain(`ORIGINAL data is at ${PRE}`)
+      expect(msg).toMatch(/RESTORED copy is at \/home\/u\/\.openclaw-restore-staging-1\/ROOT\//)
+      expect(msg).not.toContain('move the current')
+      expect(msg).toContain(`rename ${PRE} to ${HOME}/.openclaw`)
+    })
+
+    it('複製 skill 時失敗：不列出實際不存在的 skill 副本', async () => {
+      const ctx = setup()
+      ctx.fs.failOn.push({ op: 'cp', match: /skills\/s1 -> /, once: true })
+      stopFailsAfterSwap(ctx)
+      const msg = await failMessage(ctx.deps)
+      expect(ctx.fs.existsSync(`${HOME}/.agents/skills/s1`)).toBe(false)
+      expect(msg).toContain(`Replaced skills still parked in ${PARK}: s1.`)
+      expect(msg).not.toContain('Restored skills copied into')
+    })
+
+    it('原本沒有 ~/.openclaw：不宣稱有原資料可搬回', async () => {
+      const ctx = setup({ healthy: false })
+      const { fs, deps } = ctx
+      fs.rmSync(`${HOME}/.openclaw`, { recursive: true })
+      const state = stopFailsAfterSwap(ctx)
+      const msg = await failMessage(deps)
+      expect(fs.snapshot(HOME)).toEqual(state.atStop)
+      expect(msg).toContain('NOT attempted')
+      expect(msg).toMatch(/no original ~\/\.openclaw/)
+      expect(msg).not.toMatch(/ORIGINAL data is at|pre-restore-[^ ]* to /)
+      expectOnlyExistingPaths(fs, msg)
+    })
+  })
+
+  it.each(['stop', 'convert', 'start'] as const)('agent 資料庫復原的 %s 拋錯一次：回滾到原資料並啟動 gateway', async (step) => {
+    const { fs, deps, events } = setup()
+    const before = fs.snapshot(HOME) as { [k: string]: Node }
+    deps.gateway.waitAgentDatabases = async () => ['agent-database:main']
+    // 第一次呼叫屬於正常還原流程，第二次才是復原
+    const failSecond = <T extends unknown[], R>(fn: (...args: T) => R) => {
+      let n = 0
+      return (...args: T): R => {
+        if (++n === 2) throw new Error(`${step} boom`)
+        return fn(...args)
+      }
+    }
+    if (step === 'convert') deps.convertAgentDatabasesToWal = failSecond(deps.convertAgentDatabasesToWal)
+    else deps.gateway[step] = failSecond(deps.gateway[step])
+    await expect(restoreOpenClawBackup('/a', deps)).rejects.toThrow(new RegExp(`${step} boom.*rolled back to previous state`))
+    const after = fs.snapshot(HOME) as { [k: string]: Node }
+    delete after[FAILED.slice(HOME.length + 1)] // 失敗的還原內容留作檢視
+    expect(after).toEqual(before)
+    expect(events).toEqual(['stop', 'start', 'wait', ...(step === 'stop' ? [] : ['stop']), 'stop', 'start'])
   })
 
   it('M1: no live ~/.openclaw: restore works and preRestoreDir is null', async () => {
