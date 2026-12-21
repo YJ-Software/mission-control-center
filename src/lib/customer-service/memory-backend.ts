@@ -15,7 +15,7 @@ import { existsSync, readFileSync, writeFileSync, readdirSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
 import { getServerEnv } from '@/lib/server-env'
-import { applyPurposeToConfig, PURPOSE_KEY } from '@/lib/wiki/purpose'
+import { applyPurposeToConfig, PURPOSE_KEY, updateWikiConfig } from '@/lib/wiki/purpose'
 import { db } from '@/lib/db'
 import { settings } from '@/lib/schema'
 
@@ -155,33 +155,15 @@ const MEM0_DENY_PATTERN = 'openclaw-mem0__*'
 // On top of the shared plugin block, customer-service also clears the legacy
 // mem0 deny pattern from the bound agent's sandbox so it regains the
 // openclaw-mem0__* tools.
-function patchOpenclawConfig(agentId: string): { output: string; configWrittenAt?: number } {
+async function patchOpenclawConfig(agentId: string): Promise<{ output: string; configWrittenAt?: number }> {
   if (!existsSync(OPENCLAW_CONFIG)) return { output: 'openclaw.json missing — skipped' }
-  const raw = readFileSync(OPENCLAW_CONFIG, 'utf-8')
-  const cfg = JSON.parse(raw) as Record<string, any>
-
-  // Shared, conflict-free plugin config for the customer-service purpose.
-  applyPurposeToConfig(cfg, 'customer-service')
-
-  cfg.agents ??= {}
-  const list: any[] = Array.isArray(cfg.agents.list) ? cfg.agents.list : []
-  const idx = list.findIndex((a) => a?.id === agentId)
-  if (idx >= 0) {
-    const agent = list[idx]
-    const deny: string[] = Array.isArray(agent?.tools?.sandbox?.tools?.deny)
-      ? agent.tools.sandbox.tools.deny
-      : []
-    const denyIdx = deny.indexOf(MEM0_DENY_PATTERN)
-    if (denyIdx >= 0) {
-      deny.splice(denyIdx, 1)
-      agent.tools.sandbox.tools.deny = deny
-      list[idx] = agent
-      cfg.agents.list = list
-    }
-  }
-
-  const configWrittenAt = Date.now()
-  writeFileSync(OPENCLAW_CONFIG, JSON.stringify(cfg, null, 2) + '\n', 'utf-8')
+  const { configWrittenAt } = await updateWikiConfig(cfg => {
+    applyPurposeToConfig(cfg, 'customer-service')
+    const list: any[] = Array.isArray(cfg.agents?.list) ? cfg.agents.list : []
+    const deny = list.find(a => a?.id === agentId)?.tools?.sandbox?.tools?.deny
+    const index = Array.isArray(deny) ? deny.indexOf(MEM0_DENY_PATTERN) : -1
+    if (index >= 0) deny.splice(index, 1)
+  })
 
   // Persist the choice so the rest of the app (and the second-brain Wiki page)
   // agrees this machine is now in customer-service mode.
@@ -223,17 +205,10 @@ export async function setMode(): Promise<{ output: string; agentId: string | nul
     }
   }
 
+  const { output: cfgOut, configWrittenAt } = await patchOpenclawConfig(status.agentId)
   writeFileSync(status.agentsMdPath, content, 'utf-8')
-
-  const { output: cfgOut, configWrittenAt } = patchOpenclawConfig(status.agentId)
-
-  let restartOut = ''
-  try {
-    const r = await restartOpenclawGateway({ timeout: 60000, env: getServerEnv(), configWrittenAt })
-    restartOut = (r.stdout || '') + (r.stderr || '')
-  } catch (err: any) {
-    restartOut = err?.stderr ?? err?.message ?? ''
-  }
+  const r = await restartOpenclawGateway({ timeout: 60000, env: getServerEnv(), configWrittenAt })
+  const restartOut = (r.stdout || '') + (r.stderr || '')
 
   return {
     agentId: status.agentId,

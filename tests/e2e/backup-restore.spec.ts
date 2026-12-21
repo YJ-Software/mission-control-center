@@ -201,18 +201,41 @@ test('backup -> restore -> health, plugins, marker cron, chat', async ({ loggedI
     // real check below keeps its original assertions and timeout.
     // Diagnostic: which chat events did the browser actually receive (state@runId only).
     const chatFrames: string[] = []
-    const onWs = (ws: PwWebSocket) => ws.on('framereceived', ({ payload }) => {
-      const s = typeof payload === 'string' ? payload : payload.toString()
-      if (!s.includes('"event":"chat"')) return
-      try { const m = JSON.parse(s); chatFrames.push(`${m.payload?.state ?? m.payload?.stream}@${m.payload?.runId}`) } catch {}
-    })
+    let startupUnavailable = false
+    const onWs = (ws: PwWebSocket) => {
+      let warmupId: string | undefined
+      ws.on('framesent', ({ payload }) => {
+        try {
+          const m = JSON.parse(payload.toString())
+          if (m.method === 'chat.send' && m.params?.message?.startsWith('暖身，回我一個 OK (e2e-')) warmupId = m.id
+        } catch {}
+      })
+      ws.on('framereceived', ({ payload }) => {
+        try {
+          const m = JSON.parse(payload.toString())
+          if (m.event === 'chat') chatFrames.push(`${m.payload?.state ?? m.payload?.stream}@${m.payload?.runId}`)
+          if (m.type === 'res' && warmupId && m.id === warmupId && m.error?.code === 'UNAVAILABLE' &&
+            /has not completed startup inspection and preparation|^chat\.send unavailable during gateway startup\b/i.test(m.error.message)) {
+            startupUnavailable = true
+          }
+        } catch {}
+      })
+    }
     page.on('websocket', onWs)
     await page.goto(`${baseURL}/chat`)
     try {
       await expect(page.locator('[data-gateway-state="linked"]').first())
         .toBeAttached({ timeout: WARMUP_LINKED_TIMEOUT })
       const t0 = Date.now()
-      await sendChatTurnOnCurrentPage(page, '暖身，回我一個 OK', { timeout: WARMUP_TURN_TIMEOUT })
+      const warmup = () => sendChatTurnOnCurrentPage(page, '暖身，回我一個 OK', { timeout: WARMUP_TURN_TIMEOUT })
+      try {
+        await warmup()
+      } catch (error) {
+        if (!startupUnavailable) throw error
+        console.log('[backup-restore] gateway rejected warm-up during startup admission; retrying once')
+        await page.waitForTimeout(5_000)
+        await warmup()
+      }
       console.log(`[backup-restore] warm-up chat turn ok after ${Math.round((Date.now() - t0) / 1000)}s`)
     } catch (e) {
       console.log(`[backup-restore] warm-up failed (ignored, real check follows): ${(e as Error).message.split('\n')[0]}`)

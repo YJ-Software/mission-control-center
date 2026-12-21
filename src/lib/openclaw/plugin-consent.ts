@@ -21,10 +21,13 @@ import { gatewayReadWithFallback, rpcInstalledPlugins } from './rpc-fallback'
 
 // Run an openclaw subcommand and capture stdout. The probe has to read
 // `plugins list` / `plugins search` output rather than just an exit code.
-function captureOpenclaw(args: string[]): Promise<{ code: number; stdout: string }> {
+function captureOpenclaw(args: string[], configPath?: string): Promise<{ code: number; stdout: string }> {
   return withOpenclawCli(() => new Promise((resolve) => {
     const child = spawn('openclaw', ['--no-color', ...args], {
-      env: { ...process.env, PATH: augmentedPath() },
+      env: {
+        ...process.env, PATH: augmentedPath(),
+        ...(configPath ? { OPENCLAW_CONFIG_PATH: configPath } : {}),
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -43,7 +46,7 @@ function captureOpenclaw(args: string[]): Promise<{ code: number; stdout: string
 export interface PluginProbe {
   listed: (pluginId: string) => Promise<boolean>
   available: (pluginId: string) => Promise<boolean>
-  install: (pluginPackage: string) => Promise<number>
+  install: (pluginPackage: string, configPath?: string) => Promise<number>
 }
 
 export const realPluginProbe: PluginProbe = {
@@ -68,13 +71,13 @@ export const realPluginProbe: PluginProbe = {
       return false
     }
   },
-  install: async (pluginPackage) => {
+  install: async (pluginPackage, configPath) => {
     const { code } = await captureOpenclaw([
       'plugins',
       'install',
       pluginPackage,
       '--accept-capabilities',
-    ])
+    ], configPath)
     return code
   },
 }

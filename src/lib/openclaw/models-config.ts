@@ -50,13 +50,13 @@ export const OPENCLAW_READ_TIMEOUT_MS = 60_000
  * 10.7 寫入前先載入 4 個外掛：2 vCPU 閒置 throwaway 實測 15.7–19.5 s，15 s 每次都把 agent 覆寫砍成 124。 */
 export const OPENCLAW_WRITE_TIMEOUT_MS = 90_000
 
-export function runOpenclaw(args: string[], timeoutMs = OPENCLAW_READ_TIMEOUT_MS): Promise<RunResult> {
+export function runOpenclaw(args: string[], timeoutMs = OPENCLAW_READ_TIMEOUT_MS, env?: Partial<NodeJS.ProcessEnv>): Promise<RunResult> {
   return withOpenclawCli(() => new Promise((resolve) => {
     // `--log-level silent` + `--no-color` suppress most banners, but openclaw
     // 2026.6.1+ still prints the clack "Doctor warnings" box to stdout for
     // `--status-json` subcommands. We strip it post-hoc via extractJson().
     const child = spawn('openclaw', ['--log-level', 'silent', '--no-color', ...args], {
-      env: { ...process.env, PATH: augmentedPath() },
+      env: { ...process.env, PATH: augmentedPath(), ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let stdout = ''

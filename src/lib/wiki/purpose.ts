@@ -24,9 +24,10 @@
  */
 
 import { restartOpenclawGateway } from '@/lib/openclaw/restart-gateway'
-import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync } from 'fs'
-import { join, dirname } from 'path'
+import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync, readdirSync, renameSync, rmSync } from 'fs'
+import { basename, join, dirname } from 'path'
 import { homedir } from 'os'
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { db } from '@/lib/db'
 import { settings } from '@/lib/schema'
@@ -34,6 +35,7 @@ import { eq } from 'drizzle-orm'
 import { getServerEnv } from '@/lib/server-env'
 import { gatewayRequest } from '@/lib/gateway-rpc'
 import { allowPlugins } from '@/lib/plugins/allowlist'
+import { extractJson, runOpenclaw } from '@/lib/openclaw/models-config'
 import {
   ensurePluginConsented,
   realPluginProbe,
@@ -65,22 +67,84 @@ function setSetting(key: string, value: string): void {
     .run()
 }
 
-// --- openclaw.json helpers (backup on every write, same as setup.ts) ---
-
 function readOpenclawJson(): Record<string, any> {
   if (!existsSync(OPENCLAW_JSON)) return {}
   return JSON.parse(readFileSync(OPENCLAW_JSON, 'utf-8'))
 }
 
-function writeOpenclawJson(obj: Record<string, any>): number {
-  if (existsSync(OPENCLAW_JSON)) {
-    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-    copyFileSync(OPENCLAW_JSON, `${OPENCLAW_JSON}.bak.mcc-purpose-${ts}`)
+function stripRetiredWikiSettings(cfg: Record<string, any>): void {
+  const wiki = cfg.plugins?.entries?.['memory-wiki']?.config
+  if (wiki?.obsidian) delete wiki.obsidian.openAfterWrites
+  if (wiki?.ingest) {
+    delete wiki.ingest.maxConcurrentJobs
+    delete wiki.ingest.allowUrlIngest
   }
-  mkdirSync(dirname(OPENCLAW_JSON), { recursive: true })
-  const configWrittenAt = Date.now()
-  writeFileSync(OPENCLAW_JSON, JSON.stringify(obj, null, 2))
-  return configWrittenAt
+  if (wiki?.render) delete wiki.render.preserveHumanBlocks
+}
+
+async function validateWikiConfig(path: string): Promise<void> {
+  const { code, stdout, stderr } = await runOpenclaw(['config', 'validate', '--json'], undefined, {
+    OPENCLAW_CONFIG_PATH: path,
+    OPENCLAW_CONFIG_READONLY: '1',
+  })
+  let result: { valid?: boolean; issues?: { path?: string }[] }
+  try {
+    result = extractJson(stdout || stderr) as typeof result
+  } catch {
+    // An absent CLI, an unsupported subcommand or a timed-out check is unavailable.
+    if ([124, 127, 128].includes(code) || /unknown (?:command|option)|too many arguments/i.test(stdout + stderr)) return
+    throw new Error('無法取得 OpenClaw 設定驗證結果，請重試。')
+  }
+  if (result?.valid === true && code === 0) return
+  const fields = result?.issues?.slice(0, 8).map(issue => issue.path).filter(Boolean).join(', ')
+  throw new Error(`OpenClaw 拒絕知識庫設定${fields ? `（${fields}）` : ''}。請檢查 openclaw.json 的設定後重試。`)
+}
+
+/** Stage plugin installation and validation away from the gateway's config.
+ * A sibling file keeps relative OpenClaw config includes resolvable. */
+export async function updateWikiConfig(
+  edit: (cfg: Record<string, any>) => void,
+  { backupTag = 'wiki', ensurePlugins }: {
+    backupTag?: string
+    ensurePlugins?: (probe: PluginProbe) => Promise<void>
+  } = {},
+): Promise<{ config: Record<string, any>; configWrittenAt?: number }> {
+  const dir = dirname(OPENCLAW_JSON)
+  const original = existsSync(OPENCLAW_JSON) ? readFileSync(OPENCLAW_JSON, 'utf8') : undefined
+  let config = original === undefined ? {} : JSON.parse(original)
+  const candidate = join(dir, `.mcc-wiki-${randomUUID()}.json`)
+  const stage = () => writeFileSync(candidate, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 })
+  mkdirSync(dir, { recursive: true })
+  try {
+    stripRetiredWikiSettings(config)
+    await ensurePlugins?.({
+      ...realPluginProbe,
+      install: async (pkg) => {
+        stage()
+        const code = await realPluginProbe.install(pkg, candidate)
+        if (code === 0) config = JSON.parse(readFileSync(candidate, 'utf8'))
+        return code
+      },
+    })
+    edit(config)
+    stage()
+    await validateWikiConfig(candidate)
+    const current = existsSync(OPENCLAW_JSON) ? readFileSync(OPENCLAW_JSON, 'utf8') : undefined
+    if (current !== original) throw new Error('openclaw.json 在檢查期間已變更，請重試。')
+    if (original !== undefined) {
+      if (isDeepStrictEqual(config, JSON.parse(original))) return { config }
+      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      copyFileSync(OPENCLAW_JSON, `${OPENCLAW_JSON}.bak.mcc-${backupTag}-${ts}`)
+    }
+    const configWrittenAt = Date.now()
+    renameSync(candidate, OPENCLAW_JSON)
+    return { config, configWrittenAt }
+  } finally {
+    const name = basename(candidate)
+    for (const file of readdirSync(dir)) {
+      if (file === name || file.startsWith(`${name}.`)) rmSync(join(dir, file), { force: true })
+    }
+  }
 }
 
 /**
@@ -156,14 +220,13 @@ export function applyPurposeToConfig(cfg: Record<string, any>, purpose: WikiPurp
         enabled: true,
         useOfficialCli: true,
         vaultName: 'OpenClaw Wiki',
-        openAfterWrites: false,
         ...(prevWikiCfg.obsidian ?? {}),
       },
-      ingest: { autoCompile: true, maxConcurrentJobs: 1, allowUrlIngest: true, ...(prevWikiCfg.ingest ?? {}) },
+      ingest: { autoCompile: true, ...(prevWikiCfg.ingest ?? {}) },
       search: lanceActive
         ? { backend: 'shared', corpus: 'all' }
         : { backend: 'local', corpus: 'wiki' },
-      render: { preserveHumanBlocks: true, createBacklinks: true, createDashboards: true, ...(prevWikiCfg.render ?? {}) },
+      render: { createBacklinks: true, createDashboards: true, ...(prevWikiCfg.render ?? {}) },
     },
   }
 
@@ -177,6 +240,7 @@ export function applyPurposeToConfig(cfg: Record<string, any>, purpose: WikiPurp
   delete cfg.plugins.entries['memory-lancedb-pro']
   delete cfg.plugins.entries['memory-core']
 
+  stripRetiredWikiSettings(cfg)
   return cfg
 }
 
@@ -196,11 +260,11 @@ function inferPurpose(): WikiPurpose {
  * openclaw.json (memory-wiki slot ⇒ customer-service, else agent) and persists
  * the inference so subsequent reads are stable.
  */
-export function getPurpose(): WikiPurpose {
+export function getPurpose(persist = true): WikiPurpose {
   const stored = getSetting(PURPOSE_KEY)
   if (isWikiPurpose(stored)) return stored
   const inferred = inferPurpose()
-  setSetting(PURPOSE_KEY, inferred)
+  if (persist) setSetting(PURPOSE_KEY, inferred)
   return inferred
 }
 
@@ -287,29 +351,27 @@ export async function setPurpose(purpose: WikiPurpose): Promise<{
 
   // Consent must precede the write so hot reload and a fallback restart can
   // both activate the external plugin.
-  const notes: string[] = []
-  const consent = await ensurePurposePlugins(purpose, realPluginProbe, (_s, t) => notes.push(t))
-  if (consent !== 0) {
-    throw new Error(
-      `無法啟用 ${requiredExternalPlugin(purpose)?.id}（capability consent 失敗）。` +
-        `已停止套用，openclaw.json 未變更、gateway 未重啟 —— 否則 gateway 會拒絕啟動並無限重啟。\n` +
-        notes.join('\n'),
-    )
-  }
-
+  const { config, configWrittenAt } = await updateWikiConfig(cfg => {
+    applyPurposeToConfig(cfg, purpose)
+    // memory.backend is a legacy key.
+    if (cfg.memory && typeof cfg.memory === 'object' && 'backend' in cfg.memory) {
+      delete cfg.memory.backend
+      if (Object.keys(cfg.memory).length === 0) delete cfg.memory
+    }
+  }, {
+    backupTag: 'purpose',
+    ensurePlugins: async probe => {
+      const notes: string[] = []
+      const consent = await ensurePurposePlugins(purpose, probe, (_s, t) => notes.push(t))
+      if (consent !== 0) {
+        throw new Error(`無法啟用 ${requiredExternalPlugin(purpose)?.id}（capability consent 失敗）。\n${notes.join('\n')}`)
+      }
+    },
+  })
   setSetting(PURPOSE_KEY, purpose)
 
-  const cfg = readOpenclawJson()
-  applyPurposeToConfig(cfg, purpose)
-  // memory.backend is the wrong key (legacy) — strip if present.
-  if (cfg.memory && typeof cfg.memory === 'object' && 'backend' in cfg.memory) {
-    delete cfg.memory.backend
-    if (Object.keys(cfg.memory).length === 0) delete cfg.memory
-  }
-  const configWrittenAt = writeOpenclawJson(cfg)
-
   const output = `wiki.purpose = ${purpose}; openclaw.json updated\n`
-  if (await waitForAppliedPurpose(cfg)) return { output, application: 'hot-applied' }
+  if (await waitForAppliedPurpose(config)) return { output, application: 'hot-applied' }
 
   const restart = await restartOpenclawGateway({ timeout: 60_000, env: getServerEnv(), configWrittenAt })
   return { output: output + (restart.stdout || '') + (restart.stderr || ''), application: 'restarted' }

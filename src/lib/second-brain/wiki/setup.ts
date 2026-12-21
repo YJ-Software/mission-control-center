@@ -16,14 +16,14 @@
 import { restartOpenclawGateway } from '@/lib/openclaw/restart-gateway'
 import { execFile, execFileSync } from 'child_process'
 import { promisify } from 'util'
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, readdirSync } from 'fs'
-import { join, dirname } from 'path'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'fs'
+import { join } from 'path'
 import { homedir } from 'os'
 import { db } from '@/lib/db'
 import { settings } from '@/lib/schema'
 import { eq } from 'drizzle-orm'
-import { applyPurposeToConfig, getPurpose } from '@/lib/wiki/purpose'
-import { ensurePluginConsented, realPluginProbe } from '@/lib/openclaw/plugin-consent'
+import { applyPurposeToConfig, getPurpose, updateWikiConfig } from '@/lib/wiki/purpose'
+import { ensurePluginConsented, realPluginProbe, type PluginProbe } from '@/lib/openclaw/plugin-consent'
 import { withLongRun } from '@/lib/long-running'
 import { installOllamaVendor } from '@/lib/system-update/ollama-install'
 
@@ -145,16 +145,6 @@ function readOpenclawJson(): Record<string, unknown> {
   return JSON.parse(readFileSync(OPENCLAW_JSON, 'utf-8'))
 }
 
-function writeOpenclawJson(obj: Record<string, unknown>): void {
-  // Backup first — every edit, paranoid.
-  if (existsSync(OPENCLAW_JSON)) {
-    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-    copyFileSync(OPENCLAW_JSON, `${OPENCLAW_JSON}.bak.mcc-wiki-${ts}`)
-  }
-  mkdirSync(dirname(OPENCLAW_JSON), { recursive: true })
-  writeFileSync(OPENCLAW_JSON, JSON.stringify(obj, null, 2))
-}
-
 export async function detect(): Promise<DetectResult> {
   const ollamaBin = await which('ollama')
   const ollamaRunning = ollamaBin ? await ollamaApiOk() : false
@@ -190,10 +180,8 @@ export async function detect(): Promise<DetectResult> {
   }
 }
 
-/** Install + capability-consent the external memory-lancedb plugin. Idempotent
- *  — skips when OpenClaw already lists the plugin. A newly installed plugin
- *  only loads after a gateway restart, so we restart on fresh install. */
-async function ensureLancedbPlugin(progress: Progress, configWrittenAt?: number): Promise<void> {
+/** Install + capability-consent the external memory-lancedb plugin when missing. */
+async function ensureLancedbPlugin(progress: Progress, probe: PluginProbe): Promise<void> {
   // The npm project dir is NOT proof the plugin is usable: OpenClaw's startup
   // repair npm-installs a configured-but-missing plugin on its own, so the dir
   // can exist while the plugin is still absent from `plugins list` and still
@@ -203,27 +191,13 @@ async function ensureLancedbPlugin(progress: Progress, configWrittenAt?: number)
   const code = await ensurePluginConsented(
     'memory-lancedb',
     '@openclaw/memory-lancedb',
-    {
-      ...realPluginProbe,
-      install: (pluginPackage) => {
-        configWrittenAt = Date.now()
-        return realPluginProbe.install(pluginPackage)
-      },
-    },
+    probe,
     (_stream, text) => progress('install-lancedb-plugin', text),
   )
   if (code !== 0) {
     throw new Error(
       'memory-lancedb 安裝或 capability consent 失敗 —— 中止，避免 gateway 被設定成無法啟動',
     )
-  }
-  // Plugin code is only picked up after a gateway restart.
-  try {
-    await restartOpenclawGateway({ timeout: 60_000, configWrittenAt })
-    progress('install-lancedb-plugin', 'memory-lancedb 已安裝，gateway 已重啟')
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err)
-    progress('install-lancedb-plugin', `plugin 已安裝，但 gateway restart 失敗（之後重啟即可生效）: ${message.slice(0, 160)}`)
   }
 }
 
@@ -302,28 +276,6 @@ async function pullBgeM3(progress: Progress): Promise<void> {
   }
   progress('pull-bge-m3', '正在下載 bge-m3 (~1.2 GB)...')
   await execFileAsync('ollama', ['pull', 'bge-m3'], { timeout: 600_000 })
-}
-
-function editOpenclawJson(progress: Progress): number {
-  const c = readOpenclawJson() as any
-
-  // The plugin block (allow + slots + entries) is owned by the shared purpose
-  // resolver so this install flow can never disagree with the customer-service
-  // flow. Fresh installs default to 'agent'; an existing choice is respected.
-  const purpose = getPurpose()
-  applyPurposeToConfig(c, purpose)
-
-  // memory.backend (wrong key) — strip if present.
-  if (c.memory && typeof c.memory === 'object' && 'backend' in c.memory) {
-    const memObj = c.memory as Record<string, unknown>
-    delete memObj.backend
-    if (Object.keys(memObj).length === 0) delete c.memory
-  }
-
-  const configWrittenAt = Date.now()
-  writeOpenclawJson(c)
-  progress('edit-openclaw-json', `寫入 ~/.openclaw/openclaw.json (purpose=${purpose})`)
-  return configWrittenAt
 }
 
 async function initWikiVault(progress: Progress): Promise<void> {
@@ -417,16 +369,24 @@ async function runSetupSteps(progress: Progress): Promise<DetectResult> {
   }
   progress('verify-embedding', 'bge-m3 /v1/embeddings 1024d ✓')
 
-  let configWrittenAt: number | undefined
-  if (!before.openclawConfigured) {
-    configWrittenAt = editOpenclawJson(progress)
-  } else {
-    progress('edit-openclaw-json', 'openclaw.json 已配置完成')
-  }
-
   // Always ensure the external lancedb plugin is actually installed — config
   // alone isn't enough, and existing installs predating this step need healing.
-  await ensureLancedbPlugin(progress, configWrittenAt)
+  const purpose = getPurpose(false)
+  const { configWrittenAt } = await updateWikiConfig(config => {
+    if (!before.openclawConfigured) {
+      applyPurposeToConfig(config, purpose)
+      if (config.memory && typeof config.memory === 'object' && 'backend' in config.memory) {
+        delete config.memory.backend
+        if (Object.keys(config.memory).length === 0) delete config.memory
+      }
+    }
+  }, { ensurePlugins: probe => ensureLancedbPlugin(progress, probe) })
+  getPurpose()
+  progress('edit-openclaw-json', configWrittenAt
+    ? `寫入 ~/.openclaw/openclaw.json (purpose=${purpose})`
+    : 'openclaw.json 已配置完成')
+  await restartOpenclawGateway({ timeout: 60_000, configWrittenAt })
+  progress('install-lancedb-plugin', 'memory-lancedb 已安裝，gateway 已重啟')
 
   await initWikiVault(progress)
   registerObsidianVault(progress)
