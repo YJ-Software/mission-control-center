@@ -18,7 +18,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
@@ -219,6 +219,7 @@ async function main() {
     'test-results',
     '.vscode',
     '.superpowers',
+    '.ai-dispatch',    // 本機派工工具的執行紀錄
     'src',             // compiled into .next/ already
     'deploy',
     'scripts',
@@ -241,6 +242,13 @@ async function main() {
   for (const name of stripEntries) {
     const p = join(STANDALONE, name)
     if (existsSync(p)) rmSync(p, { recursive: true, force: true })
+  }
+
+  // 新工具的隱藏目錄不會自動出現在上面的清單，遇到沒看過的就中止，不要默默發給客戶。
+  const allowedHidden = new Set(['.next', '.env.example', '.env.e2e.local.example', '.eslintrc.json'])
+  const unexpected = readdirSync(STANDALONE).filter((name) => name.startsWith('.') && !allowedHidden.has(name))
+  if (unexpected.length > 0) {
+    throw new Error(`發版內容含有未允許的隱藏項目：${unexpected.join('、')}。請加入 stripEntries，確定要發佈才加入 allowedHidden。`)
   }
 
   // Ship the MCP server sources at ./deploy/mcp/ — the customer-service
