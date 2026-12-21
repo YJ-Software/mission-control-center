@@ -39,7 +39,7 @@ vi.mock('ws', async () => {
 })
 vi.mock('@/lib/agent-runtime/bootstrap', () => ({ bootstrapEnvLocal: m.bootstrap }))
 vi.mock('@/lib/db', () => ({ initDb: m.initDb, db: { select: m.dbSelect }, closeDb: vi.fn() }))
-vi.mock('@/lib/shutdown', () => ({ createGracefulShutdown: () => m.shutdown, trackConnections: () => new Set() }))
+vi.mock('@/lib/shutdown', () => ({ createGracefulShutdown: () => m.shutdown, exitOnListenError: vi.fn(), trackConnections: () => new Set() }))
 vi.mock('@/lib/terminal/session-manager', () => ({ TerminalSessionManager: class {} }))
 vi.mock('@/lib/morning-report/tunnel', () => ({ startTunnel: m.tunnel, stopTunnel: vi.fn() }))
 vi.mock('@/lib/second-brain/wiki/watcher', () => ({ startWikiWatcher: m.wiki }))

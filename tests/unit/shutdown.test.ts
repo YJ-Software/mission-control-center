@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { EventEmitter } from 'events'
-import { createGracefulShutdown, trackConnections } from '@/lib/shutdown'
+import { createServer } from 'http'
+import type { AddressInfo } from 'net'
+import { createGracefulShutdown, exitOnListenError, trackConnections } from '@/lib/shutdown'
 
 /** 模擬 http.Server：close() 要等所有連線結束才回呼 */
 function fakeServer() {
@@ -74,6 +76,14 @@ describe('createGracefulShutdown', () => {
     expect(calls).toEqual(['closeDb', 'exit:0'])
   })
 
+  it('由 process.on 帶入訊號名稱與編號時仍是 exit 0', () => {
+    const f = fakeServer()
+    const signals = new EventEmitter()
+    signals.on('SIGTERM', createGracefulShutdown(deps(f)))
+    signals.emit('SIGTERM', 'SIGTERM', 15)
+    expect(calls).toEqual(['tunnel', 'terminal', 'closeDb', 'exit:0'])
+  })
+
   it('重複收到訊號（SIGTERM 後又 SIGINT）只執行一次', () => {
     const f = fakeServer()
     f.open()
@@ -83,6 +93,58 @@ describe('createGracefulShutdown', () => {
     vi.advanceTimersByTime(10_000)
     expect(calls.filter((c) => c === 'closeDb')).toHaveLength(1)
     expect(calls.filter((c) => c.startsWith('exit:'))).toEqual(['exit:0'])
+  })
+})
+
+describe('exitOnListenError', () => {
+  const listenError = (code: string) => Object.assign(new Error(`listen ${code}`), { code, syscall: 'listen' })
+
+  it.each(['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL'])('監聽失敗（%s）：記一行 host、port、錯誤碼，以結束碼 1 走關機流程', (code) => {
+    const server = new EventEmitter()
+    const shutdown = vi.fn()
+    const logs: string[] = []
+    exitOnListenError(server, { host: '0.0.0.0', port: 4000, shutdown, log: (m) => logs.push(m) })
+    server.emit('error', listenError(code))
+    expect(shutdown.mock.calls).toEqual([[1]])
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).toContain('0.0.0.0:4000')
+    expect(logs[0]).toContain(code)
+  })
+
+  it('開始監聽之後的錯誤只記錄，不結束行程', () => {
+    const server = new EventEmitter()
+    const shutdown = vi.fn()
+    const logs: string[] = []
+    exitOnListenError(server, { host: '127.0.0.1', port: 4000, shutdown, log: (m) => logs.push(m) })
+    server.emit('listening')
+    server.emit('error', new Error('accept EMFILE'))
+    expect(shutdown).not.toHaveBeenCalled()
+    expect(logs.join()).toContain('accept EMFILE')
+  })
+
+  it('真的埠衝突：做完清理、關 DB 後 exit 1', async () => {
+    vi.useRealTimers()
+    const holder = createServer()
+    await new Promise<void>((r) => holder.listen(0, '127.0.0.1', r))
+    const { port } = holder.address() as AddressInfo
+    try {
+      const server = createServer()
+      await new Promise<void>((resolve) => {
+        const shutdown = createGracefulShutdown({
+          server,
+          sockets: [],
+          cleanups: [() => { calls.push('cleanup') }],
+          closeDb: () => { calls.push('closeDb') },
+          exit: (code) => { calls.push(`exit:${code}`); resolve() },
+          log: () => {},
+        })
+        exitOnListenError(server, { host: '127.0.0.1', port, shutdown, log: () => {} })
+        server.listen(port, '127.0.0.1')
+      })
+      expect(calls).toEqual(['cleanup', 'closeDb', 'exit:1'])
+    } finally {
+      await new Promise((r) => holder.close(r))
+    }
   })
 })
 
@@ -110,6 +172,12 @@ describe('接線（server.ts 會 spawn 整個 Next，無法直接 import 來測�
     expect(src).toMatch(/trackConnections\(server\)/)
     expect(src).toMatch(/process\.on\('SIGTERM', gracefulShutdown\)/)
     expect(src).not.toMatch(/setTimeout\(\(\) => process\.exit\(1\)/)
+  })
+  it('server.ts 在 listen 之前掛上監聽失敗處理', () => {
+    const src = read('server.ts')
+    const hook = src.search(/exitOnListenError\(server, \{[^}]*shutdown: gracefulShutdown/)
+    expect(hook).toBeGreaterThan(-1)
+    expect(hook).toBeLessThan(src.indexOf('server.listen('))
   })
   it('db.ts 把自己開的連線登記到 closeDb 的登記表', () => {
     expect(read('src/lib/db.ts')).toMatch(/registerDbConnection\(sqlite\)/)

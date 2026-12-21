@@ -34,7 +34,7 @@ import { classifyGatewayClose, routeBrowserFrameToGateway } from './src/lib/gate
 import { describeCliError, openclawCliEnv } from './src/lib/gateway/openclaw-cli'
 import { withOpenclawCli } from './src/lib/openclaw/cli-limiter'
 import { initDb, db, closeDb } from './src/lib/db'
-import { createGracefulShutdown, trackConnections } from './src/lib/shutdown'
+import { createGracefulShutdown, exitOnListenError, trackConnections } from './src/lib/shutdown'
 import { morningReportConfig } from './src/lib/schema'
 import { eq } from 'drizzle-orm'
 import { startTunnel, stopTunnel } from './src/lib/morning-report/tunnel'
@@ -820,6 +820,7 @@ app.prepare().then(async () => {
   process.on('SIGINT', gracefulShutdown)
 
   const host = process.env.HOST || '127.0.0.1'
+  exitOnListenError(server, { host, port, shutdown: gracefulShutdown })
   server.listen(port, host, () => {
     console.log(`\n🚀 Mission Control running`)
     console.log(`   Local:   http://localhost:${port}`)
