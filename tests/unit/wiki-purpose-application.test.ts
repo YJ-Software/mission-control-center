@@ -1,6 +1,6 @@
 import { gatewayMock } from './helpers/offline-owner-mocks'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { runOpenclaw } from '@/lib/openclaw/models-config'
@@ -40,12 +40,13 @@ vi.mock('@/lib/openclaw/plugin-consent', async importOriginal => ({
 let configPath: string
 let setPurpose: typeof import('@/lib/wiki/purpose').setPurpose
 let applyPurposeToConfig: typeof import('@/lib/wiki/purpose').applyPurposeToConfig
+let updateWikiConfig: typeof import('@/lib/wiki/purpose').updateWikiConfig
 
 beforeAll(async () => {
   mocks.home = mkdtempSync(path.join(tmpdir(), 'mcc-wiki-purpose-'))
   configPath = path.join(mocks.home, '.openclaw', 'openclaw.json')
   mkdirSync(path.dirname(configPath))
-  ;({ applyPurposeToConfig, setPurpose } = await import('@/lib/wiki/purpose'))
+  ;({ applyPurposeToConfig, setPurpose, updateWikiConfig } = await import('@/lib/wiki/purpose'))
 })
 
 beforeEach(() => {
@@ -55,6 +56,7 @@ beforeEach(() => {
   vi.mocked(runOpenclaw).mockReset()
   vi.mocked(runOpenclaw).mockResolvedValue({ code: 0, stdout: '{"valid":true}', stderr: '' })
   vi.mocked(realPluginProbe.listed).mockResolvedValue(true)
+  vi.mocked(realPluginProbe.install).mockReset()
   vi.mocked(restartOpenclawGateway).mockReset()
   vi.mocked(restartOpenclawGateway).mockResolvedValue({ stdout: 'restarted\n', stderr: '' })
 })
@@ -107,6 +109,50 @@ describe('setPurpose', () => {
     expect(restartOpenclawGateway).not.toHaveBeenCalled()
   })
 
+  it('updates a symlink target while validating relative includes beside the link', async () => {
+    const targetDir = mkdtempSync(path.join(mocks.home, 'target-'))
+    const target = path.join(targetDir, 'config.json')
+    const relativeTarget = path.relative(path.dirname(configPath), target)
+    const include = path.join(path.dirname(configPath), 'gateway.json')
+    writeFileSync(target, JSON.stringify({ gateway: { $include: 'gateway.json' } }))
+    chmodSync(target, 0o640)
+    const { uid, gid } = statSync(target)
+    writeFileSync(include, JSON.stringify({ mode: 'local' }))
+    rmSync(configPath)
+    symlinkSync(relativeTarget, configPath)
+    try {
+      vi.mocked(runOpenclaw).mockImplementationOnce(async (_args, _timeout, env) => {
+        const candidate = env!.OPENCLAW_CONFIG_PATH!
+        const { gateway } = JSON.parse(readFileSync(candidate, 'utf8'))
+        expect(JSON.parse(readFileSync(path.resolve(path.dirname(candidate), gateway.$include), 'utf8')))
+          .toEqual({ mode: 'local' })
+        return { code: 0, stdout: '{"valid":true}', stderr: '' }
+      })
+      await setPurpose('customer-service')
+      expect(readlinkSync(configPath)).toBe(relativeTarget)
+      expect(JSON.parse(readFileSync(target, 'utf8'))).toMatchObject({
+        gateway: { $include: 'gateway.json' },
+        plugins: { slots: { memory: 'memory-wiki' } },
+      })
+      expect(statSync(target)).toMatchObject({ uid, gid })
+      expect(statSync(target).mode & 0o777).toBe(0o640)
+    } finally {
+      rmSync(configPath)
+      rmSync(include)
+    }
+  })
+
+  it.each([0o640, undefined])('uses the right mode for an original file with mode %s', async mode => {
+    if (mode === undefined) rmSync(configPath)
+    else chmodSync(configPath, mode)
+    try {
+      await updateWikiConfig(cfg => applyPurposeToConfig(cfg, 'customer-service'))
+      expect(statSync(configPath).mode & 0o777).toBe(mode ?? 0o600)
+    } finally {
+      chmodSync(configPath, 0o600)
+    }
+  })
+
   it('keeps writes from first-time plugin consent in the candidate until validation succeeds', async () => {
     const old = readFileSync(configPath, 'utf8')
     vi.mocked(realPluginProbe.listed).mockResolvedValueOnce(false)
@@ -119,6 +165,7 @@ describe('setPurpose', () => {
       writeFileSync(candidate!, JSON.stringify(cfg))
       return 0
     })
+    vi.mocked(runOpenclaw).mockResolvedValueOnce({ code: 0, stdout: '{"valid":true}', stderr: '' })
     vi.mocked(runOpenclaw).mockImplementationOnce(async (_args, _timeout, env) => {
       const cfg = JSON.parse(readFileSync(env!.OPENCLAW_CONFIG_PATH!, 'utf8'))
       expect(cfg.plugins.installs).toHaveProperty('memory-lancedb')
@@ -127,8 +174,51 @@ describe('setPurpose', () => {
     })
     await expect(setPurpose('agent')).rejects.toThrow('OpenClaw 拒絕知識庫設定')
     expect(readFileSync(configPath, 'utf8')).toBe(old)
+    expect(realPluginProbe.install).toHaveBeenCalledOnce()
+    expect(runOpenclaw).toHaveBeenCalledTimes(2)
     expect(mocks.saveSetting).not.toHaveBeenCalled()
     expect(restartOpenclawGateway).not.toHaveBeenCalled()
+  })
+
+  it('validates the original after stripping retired keys and before first-time plugin install', async () => {
+    const old = JSON.stringify({
+      invalidField: true,
+      plugins: { entries: { 'memory-wiki': { config: { ingest: { allowUrlIngest: true } } } } },
+    })
+    writeFileSync(configPath, old)
+    vi.mocked(realPluginProbe.install).mockResolvedValue(1)
+    vi.mocked(realPluginProbe.listed).mockResolvedValueOnce(false)
+    vi.mocked(realPluginProbe.available).mockResolvedValueOnce(true)
+    vi.mocked(runOpenclaw).mockImplementationOnce(async (_args, _timeout, env) => {
+      const cfg = JSON.parse(readFileSync(env!.OPENCLAW_CONFIG_PATH!, 'utf8'))
+      expect(cfg.plugins.entries['memory-wiki'].config.ingest).toEqual({})
+      expect(cfg.plugins).not.toHaveProperty('slots')
+      return { code: 1, stdout: '{"valid":false,"issues":[{"path":"invalidField"}]}', stderr: '' }
+    })
+    await expect(setPurpose('agent')).rejects.toThrow('invalidField')
+    expect(realPluginProbe.install).not.toHaveBeenCalled()
+    expect(readFileSync(configPath, 'utf8')).toBe(old)
+    expect(mocks.saveSetting).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('preserves the validation result when cleanup fails (valid=%s)', async valid => {
+    let blocked = ''
+    vi.mocked(runOpenclaw).mockImplementationOnce(async (_args, _timeout, env) => {
+      blocked = `${env!.OPENCLAW_CONFIG_PATH}.blocked`
+      mkdirSync(blocked)
+      writeFileSync(`${env!.OPENCLAW_CONFIG_PATH}.temp`, '')
+      return { code: valid ? 0 : 1, stdout: JSON.stringify({ valid, issues: [{ path: 'invalidField' }] }), stderr: '' }
+    })
+    try {
+      const change = setPurpose('customer-service')
+      if (valid) await expect(change).resolves.toMatchObject({ application: 'restarted' })
+      else await expect(change).rejects.toThrow('invalidField')
+      expect(mocks.saveSetting).toHaveBeenCalledTimes(valid ? 1 : 0)
+      expect(readdirSync(path.dirname(configPath)).filter(file => file.startsWith('.mcc-wiki-')))
+        .toEqual([path.basename(blocked)])
+    } finally {
+      rmSync(blocked, { recursive: true })
+    }
   })
 
   it.each([127, 1])('can switch when config validation is unavailable (exit %s)', async code => {

@@ -24,8 +24,11 @@
  */
 
 import { restartOpenclawGateway } from '@/lib/openclaw/restart-gateway'
-import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync, readdirSync, renameSync, rmSync } from 'fs'
-import { basename, join, dirname } from 'path'
+import {
+  chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'fs'
+import { join, dirname } from 'path'
 import { homedir } from 'os'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -100,8 +103,7 @@ async function validateWikiConfig(path: string): Promise<void> {
   throw new Error(`OpenClaw 拒絕知識庫設定${fields ? `（${fields}）` : ''}。請檢查 openclaw.json 的設定後重試。`)
 }
 
-/** Stage plugin installation and validation away from the gateway's config.
- * A sibling file keeps relative OpenClaw config includes resolvable. */
+/** Stage beside the configured path, where OpenClaw resolves relative includes. */
 export async function updateWikiConfig(
   edit: (cfg: Record<string, any>) => void,
   { backupTag = 'wiki', ensurePlugins }: {
@@ -110,10 +112,18 @@ export async function updateWikiConfig(
   } = {},
 ): Promise<{ config: Record<string, any>; configWrittenAt?: number }> {
   const dir = dirname(OPENCLAW_JSON)
-  const original = existsSync(OPENCLAW_JSON) ? readFileSync(OPENCLAW_JSON, 'utf8') : undefined
+  const resolveTarget = () => lstatSync(OPENCLAW_JSON, { throwIfNoEntry: false })
+    ? realpathSync(OPENCLAW_JSON) : undefined
+  const target = resolveTarget()
+  const original = target === undefined ? undefined : readFileSync(target, 'utf8')
   let config = original === undefined ? {} : JSON.parse(original)
-  const candidate = join(dir, `.mcc-wiki-${randomUUID()}.json`)
+  const name = `.mcc-wiki-${randomUUID()}.json`
+  const candidate = join(dir, name)
+  let replacement = candidate
   const stage = () => writeFileSync(candidate, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 })
+  const discard = (file: string) => {
+    try { rmSync(file, { force: true }) } catch { /* Preserve the update result. */ }
+  }
   mkdirSync(dir, { recursive: true })
   try {
     stripRetiredWikiSettings(config)
@@ -121,6 +131,7 @@ export async function updateWikiConfig(
       ...realPluginProbe,
       install: async (pkg) => {
         stage()
+        await validateWikiConfig(candidate)
         const code = await realPluginProbe.install(pkg, candidate)
         if (code === 0) config = JSON.parse(readFileSync(candidate, 'utf8'))
         return code
@@ -129,21 +140,41 @@ export async function updateWikiConfig(
     edit(config)
     stage()
     await validateWikiConfig(candidate)
-    const current = existsSync(OPENCLAW_JSON) ? readFileSync(OPENCLAW_JSON, 'utf8') : undefined
-    if (current !== original) throw new Error('openclaw.json 在檢查期間已變更，請重試。')
-    if (original !== undefined) {
-      if (isDeepStrictEqual(config, JSON.parse(original))) return { config }
+    if (resolveTarget() !== target || (target !== undefined && readFileSync(target, 'utf8') !== original)) {
+      throw new Error('openclaw.json 在檢查期間已變更，請重試。')
+    }
+    if (target !== undefined) {
+      if (isDeepStrictEqual(config, JSON.parse(original!))) return { config }
+      // Keep the rename on the target's filesystem even if the link crosses directories.
+      if (dirname(target) !== realpathSync(dir)) {
+        replacement = join(dirname(target), name)
+        writeFileSync(replacement, readFileSync(candidate), { mode: 0o600, flag: 'wx' })
+      }
+      const { uid, gid, mode } = statSync(target)
+      const staged = statSync(replacement)
+      try {
+        if (staged.uid !== uid || staged.gid !== gid) chownSync(replacement, uid, gid)
+        chmodSync(replacement, mode & 0o7777)
+        if ((statSync(replacement).mode & 0o7777) !== (mode & 0o7777)) throw new Error('chmod changed the requested mode')
+      } catch (cause) {
+        throw new Error('無法保留 openclaw.json 的擁有者或權限，設定未變更。', { cause })
+      }
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-      copyFileSync(OPENCLAW_JSON, `${OPENCLAW_JSON}.bak.mcc-${backupTag}-${ts}`)
+      copyFileSync(target, `${OPENCLAW_JSON}.bak.mcc-${backupTag}-${ts}`)
+    } else {
+      chmodSync(replacement, 0o600)
     }
     const configWrittenAt = Date.now()
-    renameSync(candidate, OPENCLAW_JSON)
+    renameSync(replacement, target ?? OPENCLAW_JSON)
     return { config, configWrittenAt }
   } finally {
-    const name = basename(candidate)
-    for (const file of readdirSync(dir)) {
-      if (file === name || file.startsWith(`${name}.`)) rmSync(join(dir, file), { force: true })
-    }
+    discard(candidate)
+    if (replacement !== candidate) discard(replacement)
+    try {
+      for (const file of readdirSync(dir)) {
+        if (file.startsWith(`${name}.`)) discard(join(dir, file))
+      }
+    } catch { /* Candidate cleanup is best-effort. */ }
   }
 }
 
