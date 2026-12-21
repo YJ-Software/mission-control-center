@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync } from 'node:fs'
+import { lstatSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 
@@ -41,6 +41,8 @@ export function convertAgentDatabasesToWal(root: string): void {
       if (before.mode !== after.mode || before.uid !== after.uid || before.gid !== after.gid) {
         throw new Error('檔案權限或擁有者已變更')
       }
+      // 封存的驗證結果只適用原檔，讓 OpenClaw 重新檢查轉換後的資料庫。
+      rmSync(path + '.seal', { force: true })
     } catch (e) {
       throw new Error(`無法將 agent 資料庫切換為 WAL（${path}）：${(e as Error).message}`)
     }

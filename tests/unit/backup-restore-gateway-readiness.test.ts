@@ -3,13 +3,49 @@ import { waitForAgentDatabases } from '@/lib/backup/restore-gateway-readiness'
 
 const url = 'http://127.0.0.1:18789'
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
 
 it('回報已故障的 agent，保留其名稱', async () => {
-  const fetch = vi.fn(async () => Response.json({ ready: false, failing: ['agent-database:main'] }, { status: 503 }))
+  const fetch = vi.fn(async () => Response.json({ ready: false, failing: ['agent-database:main'],
+    agentDatabases: [{ agentId: 'main', code: 'agent-database-ownership-mismatch' }],
+  }, { status: 503 }))
   vi.stubGlobal('fetch', fetch)
   await expect(waitForAgentDatabases(url, 1000, vi.fn())).resolves.toEqual(['agent-database:main'])
   expect(fetch.mock.calls[0]).toEqual([new URL('/readyz', url), expect.anything()])
+})
+
+it.each(['agent-database-inspection-failed', undefined])('持續故障滿 30 秒才回報 agent（code=$0）', async (code) => {
+  vi.useFakeTimers()
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ready: false, failing: ['agent-database:main'],
+    agentDatabases: code ? [{ agentId: 'main', code }] : undefined,
+  }, { status: 503 })))
+  const done = vi.fn()
+  const check = waitForAgentDatabases(url, 40_000, vi.fn()).then(done)
+  await vi.advanceTimersByTimeAsync(29_000)
+  expect(done).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1000)
+  await check
+  expect(done).toHaveBeenCalledWith(['agent-database:main'])
+})
+
+it('個別 agent 的待檢查狀態會中斷連續故障計時', async () => {
+  vi.useFakeTimers()
+  let code = 'agent-database-inspection-failed'
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ready: false, failing: ['agent-database:main'],
+    agentDatabases: [{ agentId: 'main', code }],
+  }, { status: 503 })))
+  const log = vi.fn()
+  const check = waitForAgentDatabases(url, 45_000, log)
+  await vi.advanceTimersByTimeAsync(20_000)
+  code = 'agent-database-inspection-pending'
+  await vi.advanceTimersByTimeAsync(1000)
+  code = 'agent-database-inspection-failed'
+  await vi.advanceTimersByTimeAsync(24_000)
+  await expect(check).resolves.toEqual([])
+  expect(log).toHaveBeenCalledWith('stderr', expect.stringContaining('逾時'))
 })
 
 it.each([

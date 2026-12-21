@@ -2,6 +2,9 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 type Log = (stream: 'stderr' | 'system', text: string) => void
 
+// OpenClaw 每階段最多嘗試 4 次，每次 SQLite 等鎖 5 秒，三次退避含抖動最多共 4.2 秒。
+const AGENT_FAILURE_GRACE_MS = 30_000
+
 export interface RestoreGateway {
   stop(): Promise<void>
   start(): Promise<void>
@@ -14,6 +17,7 @@ export async function waitForAgentDatabases(baseUrl: string, timeoutMs: number, 
   const url = new URL('/readyz', baseUrl)
   const deadline = Date.now() + timeoutMs
   const logged = new Set<string>()
+  const failingSince = new Map<string, number>()
   const pause = () => sleep(Math.min(1000, Math.max(0, deadline - Date.now())))
   for (let remaining; (remaining = deadline - Date.now()) > 0; await pause()) {
     let body: { ready?: boolean; coreReady?: boolean; failing?: unknown[]; agentDatabases?: Array<{ agentId: string; code: string }> } | null
@@ -24,14 +28,15 @@ export async function waitForAgentDatabases(baseUrl: string, timeoutMs: number, 
         throw e
       })
     } catch {
+      failingSince.clear()
       continue
     }
     if (!Array.isArray(body?.failing)) return []
     const failing = body.failing.filter((value): value is string => typeof value === 'string')
-    const pending = new Set<string>()
+    const codes = new Map<string, string>()
     if (Array.isArray(body.agentDatabases)) {
       for (const db of body.agentDatabases) {
-        if (db?.code === 'agent-database-inspection-pending') pending.add(`agent-database:${db.agentId}`)
+        if (db?.code) codes.set(`agent-database:${db.agentId}`, db.code)
       }
     }
     const agents = failing.filter((entry) => entry.startsWith('agent-database:'))
@@ -40,11 +45,26 @@ export async function waitForAgentDatabases(baseUrl: string, timeoutMs: number, 
       logged.add(entry)
       log('system', `gateway 就緒檢查：${entry}`)
     }
-    const degraded = agents.filter((entry) => !pending.has(entry))
+    if (body.ready === true) return []
+    const failed = agents.filter((entry) => {
+      const code = codes.get(entry)
+      return code !== 'agent-database-inspection-pending' && code !== 'agent-deletion'
+    })
+    for (const entry of failingSince.keys()) {
+      if (!failed.includes(entry)) failingSince.delete(entry)
+    }
+    const now = Date.now()
+    const degraded = failed.filter((entry) => {
+      const code = codes.get(entry)
+      if (code === 'agent-database-ownership-mismatch' || code === 'agent-database-held') return true
+      const since = failingSince.get(entry) ?? now
+      failingSince.set(entry, since)
+      return now - since >= AGENT_FAILURE_GRACE_MS
+    })
     if (degraded.length) return degraded
     // 舊版沒有 coreReady。短暫的啟動狀態會先於 agent 錯誤回報。
-    if (body.ready === true || (body.coreReady !== false && !pending.size &&
-      !failing.some((entry) => entry.startsWith('startup-') || entry === 'gateway-draining'))) return []
+    if (body.coreReady !== false && !agents.length &&
+      !failing.some((entry) => entry.startsWith('startup-') || entry === 'gateway-draining')) return []
   }
   log('stderr', '警告：等待 gateway 就緒逾時，尚未確認 agent 資料庫可用，已保留還原資料')
   return []

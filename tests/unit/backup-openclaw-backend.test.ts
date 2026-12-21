@@ -272,7 +272,7 @@ describe('createOpenClawBackup / verify', () => {
   })
 })
 
-it('還原在停止 gateway 前轉換 SQLite，保留資料、檔案權限與擁有者', async () => {
+it('還原在停止 gateway 前轉換 SQLite 並移除過時的 seal，保留資料、檔案權限與擁有者', async () => {
   const home = diskFs.mkdtempSync(join(tmpdir(), 'mcc-agent-db-'))
   const { deps } = setup()
   let stagedDb = ''
@@ -287,6 +287,7 @@ it('還原在停止 gateway 前轉換 SQLite，保留資料、檔案權限與擁
     const db = new Database(stagedDb)
     db.exec('CREATE TABLE sample (value TEXT); INSERT INTO sample VALUES (\'kept\')')
     db.close()
+    diskFs.writeFileSync(stagedDb + '.seal', 'obsolete sidecar')
     diskFs.chmodSync(stagedDb, 0o640)
     original = diskFs.statSync(stagedDb)
     expect([...diskFs.readFileSync(stagedDb).subarray(18, 20)]).toEqual([1, 1])
@@ -294,12 +295,13 @@ it('還原在停止 gateway 前轉換 SQLite，保留資料、檔案權限與擁
   }
   deps.gateway.stop = async () => {
     expect([...diskFs.readFileSync(stagedDb).subarray(18, 20)]).toEqual([2, 2])
+    expect(diskFs.existsSync(stagedDb + '.seal')).toBe(false)
   }
   try {
     await restoreOpenClawBackup('/a', deps)
     const live = join(home, '.openclaw', 'agents', 'main', 'agent', 'openclaw-agent.sqlite')
     expect(diskFs.statSync(live)).toMatchObject({ mode: original!.mode, uid: original!.uid, gid: original!.gid })
-    for (const suffix of ['-wal', '-shm']) expect(diskFs.existsSync(live + suffix)).toBe(false)
+    for (const suffix of ['-wal', '-shm', '.seal']) expect(diskFs.existsSync(live + suffix)).toBe(false)
     const db = new Database(live, { readonly: true })
     try { expect(db.prepare('SELECT value FROM sample').get()).toEqual({ value: 'kept' }) } finally { db.close() }
   } finally {
@@ -474,6 +476,29 @@ describe('restoreOpenClawBackup', () => {
     await expect(restoreOpenClawBackup('/a', deps)).rejects.toThrow('無法將 agent 資料庫切換為 WAL')
     expect(fs.snapshot(HOME)).toEqual(before)
     expect(events).toEqual([])
+  })
+
+  it('短暫的 agent 資料庫故障自行復原，不重啟 gateway 或回滾資料', async () => {
+    const { waitForAgentDatabases } = await import('@/lib/backup/restore-gateway-readiness')
+    const { fs, deps, events } = setup()
+    const convert = vi.fn()
+    deps.convertAgentDatabasesToWal = convert
+    deps.gateway.waitAgentDatabases = (timeout) => waitForAgentDatabases('http://127.0.0.1:18789', timeout, vi.fn())
+    const fetch = vi.fn(async () => Response.json({ ready: true, failing: [] }))
+      .mockImplementationOnce(async () => Response.json({ ready: false, coreReady: false,
+        failing: ['agent-database:main'],
+        agentDatabases: [{ agentId: 'main', code: 'agent-database-inspection-failed' }],
+      }, { status: 503 }))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      await expect(restoreOpenClawBackup('/a', deps)).resolves.toMatchObject({ preRestoreDir: PRE })
+      expect(fetch).toHaveBeenCalledTimes(2)
+      expect(events).toEqual(['stop', 'start', 'wait'])
+      expect(convert).toHaveBeenCalledTimes(1)
+      expect(fs.snapshot(`${HOME}/.openclaw/openclaw.json`)).toBe('RESTORED-CONFIG')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it.each([{ remaining: [] }, { remaining: ['agent-database:main'] }])('偵測到 agent 資料庫故障時只嘗試復原一次（$remaining）', async ({ remaining }) => {
